@@ -1,0 +1,17 @@
+name: Hourly Treasury Reconciliation
+
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run server treasury reconciliation
+        run: |
+          curl -sS -f -X POST "${{ secrets.APP_URL }}/api/paid/internal/reconcile" \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            -H "Content-Type: application/json" \
+            -d '{}'

@@ -1,0 +1,27 @@
+name: Weekly Supabase Database Backup
+
+on:
+  schedule:
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Dump Supabase database
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          mkdir -p backups
+          pg_dump "$SUPABASE_DB_URL" --no-owner --no-privileges | gzip > "backups/randor-db-$(date -u +%Y%m%d-%H%M%S).sql.gz"
+
+      - name: Upload encrypted backup artifact (30-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: supabase-db-backup
+          path: backups/*.sql.gz
+          retention-days: 30

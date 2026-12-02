@@ -1,0 +1,14 @@
+name: Health Keepalive
+
+on:
+  schedule:
+    - cron: '0 0 */3 * *'
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping paid API health endpoint
+        run: |
+          curl -sS -f "${{ secrets.APP_URL }}/api/paid/health"

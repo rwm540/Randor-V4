@@ -1,0 +1,3483 @@
+import React, { useEffect, useRef } from 'react';
+import { BUILDING_BLUEPRINTS, MISSILE_BLUEPRINTS } from '../game/economy';
+import {
+  FACTION_META,
+  TERRITORY_NEUTRAL_GAP,
+  areFactionsHostile,
+  clearUnitSelection,
+  computeFactionWorkforceStats,
+  computeFlagBearerRadius,
+  computePlayerTerritoryCamera,
+  countFactionUnits,
+  demolishBuilding,
+  findFriendlyPlacedMissileAt,
+  findFriendlyUnitAt,
+  firePlacedMissile,
+  getActivePactBetween,
+  getBestEnemyTerritoryMargin,
+  getFactionColor,
+  getFactionLayout,
+  getFactionTerritoryMargin,
+  isValidBuildLocation,
+  isValidMissilePadLocation,
+  issueMoveArcCommand,
+  placeBuilding,
+  placeMissilePad,
+  selectUnitsInWorldRect,
+  stepSimulation,
+  transferUnitsToAlliedBase,
+} from '../game/rtsEngine';
+import {
+  getBuildingLabel,
+  getResourceLabel,
+  localizeEntityLabel,
+  localizeFactionLabel,
+  t,
+} from '../i18n/translations';
+import { CrestAtlas, SpriteAtlas, SpriteKey } from '../game/sprites';
+import { BIOME_PALETTES } from '../game/terrain';
+import { gameAudio } from '../game/audio';
+import { isWorldPointInCameraAudioZone } from '../game/audioCatalog';
+import { Ticker } from 'pixi.js';
+import { ExplosionWave, PixiBattlefieldLayer } from '../game/pixiUnitRenderer';
+import {
+  ActiveMissile,
+  AutoTradeRule,
+  Building,
+  BuildingKind,
+  CrestId,
+  DifficultyLevel,
+  DiplomacyOfferTerms,
+  DiplomaticPact,
+  EnemyCastleStatus,
+  EnemyFaction,
+  Faction,
+  FloatingPopup,
+  GameMode,
+  LanguageCode,
+  MissileKind,
+  Particle,
+  PlacedMissile,
+  RoadPath,
+  RtsMatchState,
+  TensionPhase,
+  TrainingOrder,
+  TreeProp,
+  UnitKind,
+} from '../game/types';
+
+export interface HudSnapshot {
+  mode: GameMode;
+  tournamentId?: string;
+  tournamentTitle?: string;
+  tournamentEndsAtMs?: number;
+  demoPlayerName: string;
+  phase: RtsMatchState['phase'];
+  outcome: RtsMatchState['outcome'];
+  biomeLabelFa: string;
+  biome: RtsMatchState['biome'];
+  terrainSeed: number;
+  difficulty: DifficultyLevel;
+  playerCrestId: CrestId;
+  factionNames: Partial<Record<Faction, string>>;
+  water: number;
+  wheat: number;
+  wood: number;
+  stone: number;
+  gameDollars: number;
+  popCount: number;
+  popCap: number;
+  workerPop: number;
+  militaryPop: number;
+  workforceEffPct: number;
+  rationPct: number;
+  selectedUnitCount: number;
+  selectedFlagBearerId: string | null;
+  selectedFlagBearerCount: number;
+  selectedBuildingId: string | null;
+  selectedBuildingKind: BuildingKind | null;
+  selectedBuildingName: string | null;
+  selectedBuildingIsDemolishable: boolean;
+  selectedBarracksIndex: number | null;
+  totalOwnBarracks: number;
+  selectedBarracksQueueCount: number;
+  activeBuildMode: BuildingKind | null;
+  activeMissileKind: MissileKind | null;
+  selectedMissileId: string | null;
+  selectedMissileKind: MissileKind | null;
+  placedMissileCount: number;
+  castleX: number;
+  castleY: number;
+  alliedBarracks: Array<{ id: string; faction: Faction; name: string; ownerLabel: string }>;
+  deployBatchSize: 1 | 3 | 5;
+  queueCount: number;
+  playerCastleHp: number;
+  playerCastleMaxHp: number;
+  enemyCount: number;
+  enemyCastlesAlive: number;
+  livingCastlesCount: number;
+  enemyCastles: EnemyCastleStatus[];
+  pacts: DiplomaticPact[];
+  diplomacyTerms: Record<EnemyFaction, DiplomacyOfferTerms>;
+  tensionPhase: TensionPhase;
+  breathingRemainingSec: number;
+  elapsedSeconds: number;
+  unitsTrained: number;
+  enemyUnitsDefeated: number;
+  buildingsConstructed: number;
+  eventMessage: string;
+  autoTradeRules: AutoTradeRule[];
+  enemyAutoTradeActiveCount: number;
+  territoryAreaSqM: number;
+}
+
+interface BattlefieldCanvasProps {
+  matchRef: React.MutableRefObject<RtsMatchState>;
+  spritesRef: React.MutableRefObject<SpriteAtlas>;
+  crestsRef: React.MutableRefObject<CrestAtlas>;
+  lang: LanguageCode;
+  touchTool: 'command' | 'pan';
+  onHudSync: (snapshot: HudSnapshot) => void;
+  onPhaseChange: (phase: RtsMatchState['phase']) => void;
+  onTogglePause: () => void;
+  onToggleMute: () => void;
+  onRestart: () => void;
+  cameraRef: React.MutableRefObject<{ x: number; y: number; zoom: number }>;
+}
+
+const PARTICLE_POOL_SIZE = 320;
+const POPUP_POOL_SIZE = 44;
+const EXPLOSION_POOL_SIZE = 28;
+
+// Reusable scratch buffers for zero-allocation per-frame rendering & snapshots
+const scratchOwnBarracksIds: string[] = [];
+const scratchVisibleBuildings: Building[] = [];
+const scratchBarracksOrdersMap = new Map<string, TrainingOrder[]>();
+const scratchTrainingOrderPool: TrainingOrder[][] = [];
+const scratchEdgePts = new Float64Array(4);
+const scratchLivingCastleFactions = new Set<Faction>();
+
+interface FortSpan {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  ang: number;
+  len: number;
+  alpha: number;
+  kind: 'trench' | 'wall';
+}
+const scratchActiveForts: Building[] = [];
+const scratchFortById = new Map<string, Building>();
+const scratchHasChild = new Set<string>();
+const scratchTrenchSpans: FortSpan[] = [];
+const scratchWallSpans: FortSpan[] = [];
+const scratchFortSpanPool: FortSpan[] = [];
+
+function acquireFortSpan(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  ang: number,
+  len: number,
+  alpha: number,
+  kind: 'trench' | 'wall'
+): FortSpan {
+  const s = scratchFortSpanPool.pop();
+  if (s) {
+    s.x1 = x1;
+    s.y1 = y1;
+    s.x2 = x2;
+    s.y2 = y2;
+    s.ang = ang;
+    s.len = len;
+    s.alpha = alpha;
+    s.kind = kind;
+    return s;
+  }
+  return { x1, y1, x2, y2, ang, len, alpha, kind };
+}
+
+function getMinimapRect(viewW: number, viewH: number, worldW: number, worldH: number) {
+  const aspect = worldH / Math.max(1, worldW);
+  const isMobile = viewW < 640;
+  const w = isMobile ? Math.min(108, Math.round(viewW * 0.28)) : Math.min(196, Math.round(viewW * 0.19));
+  const h = Math.round(w * aspect);
+  return {
+    x: isMobile ? viewW - w - 10 : viewW - w - 14,
+    y: isMobile ? viewH - h - 10 : viewH - h - 14,
+    w,
+    h,
+  };
+}
+
+export function buildHudSnapshot(state: RtsMatchState): HudSnapshot {
+  const myFaction: Faction = 'player';
+  const pLayout = getFactionLayout(state, myFaction);
+
+  let pCastle: Building | undefined;
+  let totalPlayerCastleHp = 0;
+  let totalPlayerCastleMaxHp = 0;
+  let selBuilding: Building | undefined;
+  let selectedBarracksIndex: number | null = null;
+  let selectedBarracksId: string | null = null;
+  let totalOwnBarracks = 0;
+  const alliedBarracks: Array<{ id: string; faction: Faction; name: string; ownerLabel: string }> = [];
+  scratchLivingCastleFactions.clear();
+
+  for (let i = 0; i < state.buildings.length; i++) {
+    const b = state.buildings[i];
+    if (b.hp <= 0) continue;
+    if (b.id === state.selectedBuildingId) {
+      selBuilding = b;
+    }
+    if (b.kind === 'castle') {
+      scratchLivingCastleFactions.add(b.faction);
+      if (b.faction === myFaction) {
+        if (!pCastle) pCastle = b;
+        totalPlayerCastleHp += b.hp;
+        totalPlayerCastleMaxHp += b.maxHp;
+      }
+    } else if (b.kind === 'barracks') {
+      if (b.faction === myFaction) {
+        totalOwnBarracks++;
+        if (b.id === state.selectedBuildingId) {
+          selectedBarracksIndex = totalOwnBarracks;
+          selectedBarracksId = b.id;
+        }
+      } else if (!areFactionsHostile(state, myFaction, b.faction)) {
+        alliedBarracks.push({
+          id: b.id,
+          faction: b.faction,
+          name: b.name || BUILDING_BLUEPRINTS.barracks.labelFa,
+          ownerLabel: state.factionNames?.[b.faction] || FACTION_META[b.faction].labelFa,
+        });
+      }
+    }
+  }
+
+  let firstSelectedFlagBearerId: string | null = null;
+  let selectedFlagBearerCount = 0;
+  if (state.selectedUnitIds.length > 0) {
+    const selSet = new Set(state.selectedUnitIds);
+    for (let i = 0; i < state.units.length; i++) {
+      const u = state.units[i];
+      if (!u.isDead && u.faction === myFaction && u.kind === 'flag_bearer' && selSet.has(u.id)) {
+        if (!firstSelectedFlagBearerId) firstSelectedFlagBearerId = u.id;
+        selectedFlagBearerCount++;
+      }
+    }
+  }
+
+  let selectedBarracksQueueCount = 0;
+  let queueCount = 0;
+  for (let i = 0; i < state.trainingQueue.length; i++) {
+    const q = state.trainingQueue[i];
+    if (q.faction === myFaction) queueCount++;
+    if (selectedBarracksId && q.barracksId === selectedBarracksId) {
+      selectedBarracksQueueCount++;
+    }
+  }
+
+  const pRes = state.factionResources[myFaction] ?? { water: 0, wheat: 0, wood: 0, stone: 0 };
+  const wf = computeFactionWorkforceStats(state.buildings, state.units, state.trainingQueue, myFaction);
+
+  let selectedPad: PlacedMissile | undefined;
+  let placedMissileCount = 0;
+  const placedMissiles = state.placedMissiles ?? [];
+  for (let i = 0; i < placedMissiles.length; i++) {
+    const pm = placedMissiles[i];
+    if (pm.hp <= 0 || pm.faction !== myFaction) continue;
+    placedMissileCount++;
+    if (state.selectedMissileId && pm.id === state.selectedMissileId) {
+      selectedPad = pm;
+    }
+  }
+
+  const autoTradeRules = (state.factionAutoTradeRules?.[myFaction] ?? []).map((r) => ({ ...r }));
+  let enemyAutoTradeActiveCount = 0;
+  for (let i = 0; i < state.activeEnemyFactions.length; i++) {
+    const ef = state.activeEnemyFactions[i];
+    if (!scratchLivingCastleFactions.has(ef)) continue;
+    const efRules = state.factionAutoTradeRules?.[ef] ?? [];
+    for (let j = 0; j < efRules.length; j++) {
+      if (efRules[j].enabled) enemyAutoTradeActiveCount++;
+    }
+  }
+  if (cachedTerritoryAreas.size === 0 || cachedTerritorySeed !== state.terrainSeed) {
+    getTerritoryContours(state);
+  }
+  const territoryAreaSqM = cachedTerritoryAreas.get(myFaction) ?? 0;
+  return {
+    mode: state.mode,
+    tournamentId: state.tournamentId,
+    tournamentTitle: state.tournamentTitle,
+    tournamentEndsAtMs: state.tournamentEndsAtMs,
+    demoPlayerName: state.factionNames?.[myFaction] || state.demoPlayerName,
+    phase: state.phase,
+    outcome: state.outcome,
+    biomeLabelFa: state.biomeLabelFa,
+    biome: state.biome,
+    terrainSeed: state.terrainSeed,
+    difficulty: state.difficulty,
+    playerCrestId: state.factionCrests?.[myFaction] ?? state.playerCrestId,
+    factionNames: state.factionNames ?? {},
+    water: Math.round(pRes.water),
+    wheat: Math.round(pRes.wheat),
+    wood: Math.round(pRes.wood),
+    stone: Math.round(pRes.stone),
+    gameDollars: Math.round((state.factionDollars?.[myFaction] ?? 0) * 100) / 100,
+    popCount: wf.usedPop,
+    popCap: wf.popCap,
+    workerPop: wf.workerPop,
+    militaryPop: wf.militaryPop,
+    workforceEffPct: Math.round(wf.workforceEfficiency * 100),
+    rationPct: Math.round((state.factionRationEfficiency[myFaction] ?? 1) * 100),
+    selectedUnitCount: state.selectedUnitIds.length,
+    selectedFlagBearerId: firstSelectedFlagBearerId,
+    selectedFlagBearerCount,
+    selectedBuildingId: selBuilding ? selBuilding.id : null,
+    selectedBuildingKind: selBuilding ? selBuilding.kind : null,
+    selectedBuildingName: selBuilding
+      ? selBuilding.name || BUILDING_BLUEPRINTS[selBuilding.kind]?.labelFa || null
+      : null,
+    selectedBuildingIsDemolishable: Boolean(
+      selBuilding && selBuilding.faction === myFaction && selBuilding.kind !== 'castle'
+    ),
+    selectedBarracksIndex,
+    totalOwnBarracks,
+    selectedBarracksQueueCount,
+    activeBuildMode: state.activeBuildMode,
+    activeMissileKind: state.activeMissileKind ?? null,
+    selectedMissileId: selectedPad?.id ?? null,
+    selectedMissileKind: selectedPad?.kind ?? null,
+    placedMissileCount,
+    castleX: pCastle?.x ?? pLayout.castleX,
+    castleY: pCastle?.y ?? pLayout.castleY,
+    alliedBarracks,
+    deployBatchSize: state.deployBatchSize,
+    queueCount,
+    playerCastleHp: Math.round(totalPlayerCastleHp),
+    playerCastleMaxHp:
+      totalPlayerCastleMaxHp > 0 ? totalPlayerCastleMaxHp : BUILDING_BLUEPRINTS.castle.maxHp,
+    enemyCount: state.stats.enemyCount,
+    enemyCastlesAlive: state.stats.enemyCastlesAlive,
+    livingCastlesCount: scratchLivingCastleFactions.size,
+    enemyCastles: state.stats.enemyCastles,
+    pacts: state.pacts ?? [],
+    diplomacyTerms: state.diplomacyTerms,
+    tensionPhase: state.stats.tensionPhase,
+    breathingRemainingSec: state.stats.breathingRemainingSec,
+    elapsedSeconds: Math.round(state.stats.elapsedSeconds),
+    unitsTrained: state.stats.unitsTrained,
+    enemyUnitsDefeated: state.stats.enemyUnitsDefeated,
+    buildingsConstructed: state.stats.buildingsConstructed,
+    eventMessage: state.lastEventMessage,
+    autoTradeRules,
+    enemyAutoTradeActiveCount,
+    territoryAreaSqM,
+  };
+}
+
+function spawnPopup(
+  popups: FloatingPopup[],
+  x: number,
+  y: number,
+  text: string,
+  color: string
+): void {
+  for (let i = 0; i < popups.length; i++) {
+    const p = popups[i];
+    if (!p.active) {
+      p.active = true;
+      p.x = x;
+      p.y = y - 10;
+      p.text = text;
+      p.color = color;
+      p.maxLife = 1.15;
+      p.life = 1.15;
+      return;
+    }
+  }
+}
+
+export const BattlefieldCanvas: React.FC<BattlefieldCanvasProps> = ({
+  matchRef,
+  spritesRef,
+  crestsRef,
+  lang,
+  touchTool,
+  onHudSync,
+  onPhaseChange,
+  onTogglePause,
+  onToggleMute,
+  onRestart,
+  cameraRef,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const touchToolRef = useRef<'command' | 'pan'>(touchTool);
+  touchToolRef.current = touchTool;
+  const langRef = useRef<LanguageCode>(lang);
+  langRef.current = lang;
+
+  const callbacksRef = useRef({
+    onHudSync,
+    onPhaseChange,
+    onTogglePause,
+    onToggleMute,
+    onRestart,
+  });
+  callbacksRef.current = {
+    onHudSync,
+    onPhaseChange,
+    onTogglePause,
+    onToggleMute,
+    onRestart,
+  };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const overlayCanvas = overlayCanvasRef.current;
+    const container = containerRef.current;
+    if (!canvas || !overlayCanvas || !container) return;
+
+    const ctx = canvas.getContext('2d');
+    const overlayCtx = overlayCanvas.getContext('2d');
+    if (!ctx || !overlayCtx) return;
+
+    const pixiLayer = new PixiBattlefieldLayer();
+
+    const particles: Particle[] = Array.from({ length: PARTICLE_POOL_SIZE }, () => ({
+      active: false,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      size: 3,
+      life: 0,
+      maxLife: 0.3,
+      color: '#24221C',
+    }));
+
+    const popups: FloatingPopup[] = Array.from({ length: POPUP_POOL_SIZE }, () => ({
+      active: false,
+      x: 0,
+      y: 0,
+      text: '',
+      color: '#15803D',
+      life: 0,
+      maxLife: 1,
+    }));
+
+    const explosions: ExplosionWave[] = Array.from({ length: EXPLOSION_POOL_SIZE }, () => ({
+      active: false,
+      x: 0,
+      y: 0,
+      life: 0,
+      maxLife: 0.42,
+      maxRadius: 46,
+    }));
+
+    const keysPressed = new Set<string>();
+    const pointerState = {
+      isDraggingMarquee: false,
+      isDragBuilding: false,
+      lastBuildDragX: 0,
+      lastBuildDragY: 0,
+      lastBuildSegmentId: null as string | null,
+      dragBuildCount: 0,
+      isPanning: false,
+      isDraggingMinimap: false,
+      dragStartScreenX: 0,
+      dragStartScreenY: 0,
+      dragCurrentScreenX: 0,
+      dragCurrentScreenY: 0,
+      hoverWorldX: 400,
+      hoverWorldY: 1200,
+      panLastX: 0,
+      panLastY: 0,
+      pinchStartDist: 0,
+      pinchStartZoom: 0.65,
+      pinchMidX: 0,
+      pinchMidY: 0,
+      longPressTriggered: false,
+      twoFingerCancelLock: false,
+      twoFingerTapStart: 0,
+      twoFingerMoved: false,
+      twoFingerDistStart: 0,
+      twoFingerMidStartX: 0,
+      twoFingerMidStartY: 0,
+      targetReticleX: 0,
+      targetReticleY: 0,
+      targetReticleTimer: 0,
+      targetReticleHostile: false,
+    };
+
+    let longPressTimer: number | null = null;
+    const cancelLongPress = () => {
+      if (longPressTimer !== null) {
+        window.clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+    };
+
+    let viewW = container.clientWidth || 1280;
+    let viewH = container.clientHeight || 720;
+    let currentDpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    let userManualZoom = false;
+    let userManualCamera = false;
+    let fittedPlayingOnce = false;
+
+    const fitCameraToView = () => {
+      const rect = container.getBoundingClientRect();
+      viewW = Math.max(320, Math.round(rect.width));
+      viewH = Math.max(240, Math.round(rect.height));
+      currentDpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(viewW * currentDpr);
+      canvas.height = Math.round(viewH * currentDpr);
+      canvas.style.width = `${viewW}px`;
+      canvas.style.height = `${viewH}px`;
+      ctx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+
+      overlayCanvas.width = Math.round(viewW * currentDpr);
+      overlayCanvas.height = Math.round(viewH * currentDpr);
+      overlayCanvas.style.width = `${viewW}px`;
+      overlayCanvas.style.height = `${viewH}px`;
+      overlayCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+
+      pixiLayer.resize(viewW, viewH, currentDpr);
+
+      const world = matchRef.current;
+      const fitZoom = Math.max(
+        0.14,
+        Math.min(0.85, Math.min((viewW - 32) / world.worldWidth, (viewH - 120) / world.worldHeight))
+      );
+      if (world.phase === 'title') {
+        fittedPlayingOnce = false;
+        userManualCamera = false;
+        if (cameraRef.current.zoom <= 0 || !userManualZoom) {
+          cameraRef.current.zoom = fitZoom;
+          cameraRef.current.x = world.worldWidth * 0.5;
+          cameraRef.current.y = world.worldHeight * 0.5;
+        }
+      } else if (cameraRef.current.zoom <= 0 || (!userManualCamera && !userManualZoom && !fittedPlayingOnce)) {
+        const pLayout = getFactionLayout(world, 'player');
+        const basePlayingZoom = viewW < 640 ? 0.66 : Math.max(0.82, Math.min(0.95, fitZoom * 2.75));
+        cameraRef.current.zoom = basePlayingZoom;
+        cameraRef.current.x = pLayout.castleX + pLayout.dirX * 260;
+        cameraRef.current.y = pLayout.castleY + pLayout.dirY * 140;
+        fittedPlayingOnce = true;
+      }
+    };
+
+    fitCameraToView();
+    const ro = new ResizeObserver(fitCameraToView);
+    ro.observe(container);
+
+    const screenToWorld = (clientX: number, clientY: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const cam = cameraRef.current;
+      const wx = (sx - viewW * 0.5) / cam.zoom + cam.x;
+      const wy = (sy - viewH * 0.5) / cam.zoom + cam.y;
+      return { sx, sy, wx, wy };
+    };
+
+    const jumpCameraFromMinimap = (sx: number, sy: number) => {
+      const world = matchRef.current;
+      const mm = getMinimapRect(viewW, viewH, world.worldWidth, world.worldHeight);
+      const rx = Math.max(0, Math.min(1, (sx - mm.x) / mm.w));
+      const ry = Math.max(0, Math.min(1, (sy - mm.y) / mm.h));
+      userManualCamera = true;
+      cameraRef.current.x = rx * world.worldWidth;
+      cameraRef.current.y = ry * world.worldHeight;
+    };
+
+    const triggerMoveOrder = (state: RtsMatchState, wx: number, wy: number) => {
+      const myFaction: Faction = 'player';
+      const validIds = state.selectedUnitIds.filter((id) =>
+        state.units.some((u) => u.id === id && u.faction === myFaction && !u.isDead)
+      );
+      if (validIds.length === 0) {
+        state.selectedUnitIds = [];
+        return;
+      }
+      state.selectedUnitIds = validIds;
+
+      const hitEnemyUnit = state.units.some(
+        (u) => u.faction !== myFaction && !u.isDead && Math.hypot(u.x - wx, u.y - wy) <= u.radius + 24
+      );
+      const hitEnemyBld = state.buildings.some(
+        (b) =>
+          b.faction !== myFaction &&
+          b.hp > 0 &&
+          Math.abs(b.x - wx) <= b.width * 0.58 &&
+          Math.abs(b.y - wy) <= b.height * 0.58
+      );
+      pointerState.targetReticleX = wx;
+      pointerState.targetReticleY = wy;
+      pointerState.targetReticleTimer = 0.7;
+      pointerState.targetReticleHostile = hitEnemyUnit || hitEnemyBld;
+
+      issueMoveArcCommand(state, validIds, wx, wy, myFaction);
+      gameAudio.playBuild();
+      callbacksRef.current.onHudSync(buildHudSnapshot(state));
+    };
+
+    const handleTapOrClick = (wx: number, wy: number) => {
+      const state = matchRef.current;
+      const myFaction: Faction = 'player';
+
+      if (state.activeMissileKind) {
+        const mKind = state.activeMissileKind;
+        const padRes = placeMissilePad(state, mKind, myFaction, wx, wy);
+        if (padRes.ok) {
+          gameAudio.playBuild();
+          spawnPopup(popups, wx, wy, '🎯', '#B91C1C');
+        } else if (padRes.reason) {
+          state.lastEventMessage = padRes.reason;
+          state.lastEventCounter += 1;
+        }
+        callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        return;
+      }
+
+      if (state.selectedMissileId) {
+        const clickedPad = findFriendlyPlacedMissileAt(state, wx, wy, myFaction, 34);
+        if (clickedPad) {
+          if (clickedPad.id !== state.selectedMissileId) {
+            state.selectedMissileId = clickedPad.id;
+            state.selectedUnitIds = [];
+            state.selectedBuildingId = null;
+          } else {
+            state.lastEventMessage = 'موشک آماده شلیک است؛ روی هدف کلیک کنید.';
+            state.lastEventCounter += 1;
+          }
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          return;
+        }
+        const fireRes = firePlacedMissile(state, state.selectedMissileId, myFaction, wx, wy);
+        if (fireRes.ok) {
+          gameAudio.playMissileLaunch();
+          spawnPopup(popups, wx, wy, '🚀', '#B91C1C');
+        } else if (fireRes.reason) {
+          state.lastEventMessage = fireRes.reason;
+          state.lastEventCounter += 1;
+        }
+        callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        return;
+      }
+
+      if (state.activeBuildMode) {
+        const bKind = state.activeBuildMode;
+        const keepBuildMode = bKind === 'wall' || bKind === 'trench';
+        const myCastle = state.buildings.find(
+          (b) => b.faction === myFaction && b.kind === 'castle' && b.hp > 0
+        );
+        const tangentAngle = keepBuildMode
+          ? Math.atan2(wy - (myCastle?.y ?? wy), wx - (myCastle?.x ?? wx)) + Math.PI * 0.5
+          : undefined;
+        const result = placeBuilding(state, bKind, myFaction, wx, wy, keepBuildMode, {
+          angle: tangentAngle,
+          prevSegmentId: null,
+        });
+        if (result.ok) {
+          gameAudio.playBuild();
+          spawnPopup(popups, wx, wy, getBuildingLabel(bKind, langRef.current), '#1D4ED8');
+        } else if (result.reason) {
+          state.lastEventMessage = result.reason;
+          state.lastEventCounter += 1;
+        }
+        callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        return;
+      }
+
+      const clickedPad = findFriendlyPlacedMissileAt(state, wx, wy, myFaction, 34);
+      if (clickedPad) {
+        state.selectedMissileId = clickedPad.id;
+        state.selectedUnitIds = [];
+        state.selectedBuildingId = null;
+        state.lastEventMessage = 'موشک آماده شلیک است؛ روی هدف کلیک کنید.';
+        state.lastEventCounter += 1;
+        callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        return;
+      }
+
+      const clickedUnit = findFriendlyUnitAt(state, wx, wy, myFaction, 10);
+      if (clickedUnit) {
+        state.selectedUnitIds = [clickedUnit.id];
+        callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        return;
+      }
+
+      const clickedBuilding = state.buildings.find(
+        (b) =>
+          b.faction === myFaction &&
+          b.hp > 0 &&
+          Math.abs(b.x - wx) <= b.width * 0.48 &&
+          Math.abs(b.y - wy) <= b.height * 0.48
+      );
+      if (clickedBuilding) {
+        state.selectedBuildingId = clickedBuilding.id;
+        if (clickedBuilding.kind === 'barracks') {
+          state.selectedUnitIds = [];
+        }
+        callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        return;
+      }
+
+      if (state.selectedUnitIds.length > 0) {
+        const clickedAllyBarracks = state.buildings.find(
+          (b) =>
+            b.faction !== myFaction &&
+            b.kind === 'barracks' &&
+            b.hp > 0 &&
+            !areFactionsHostile(state, myFaction, b.faction) &&
+            Math.abs(b.x - wx) <= b.width * 0.52 &&
+            Math.abs(b.y - wy) <= b.height * 0.52
+        );
+        if (clickedAllyBarracks) {
+          const tr = transferUnitsToAlliedBase(
+            state,
+            state.selectedUnitIds,
+            clickedAllyBarracks.id,
+            myFaction
+          );
+          if (tr.ok) {
+            spawnPopup(popups, clickedAllyBarracks.x, clickedAllyBarracks.y, '⇄', '#1D4ED8');
+          }
+          gameAudio.playBuild();
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          return;
+        }
+        triggerMoveOrder(state, wx, wy);
+      }
+    };
+
+    const handleMouseDown = (e: MouseEvent) => {
+      const state = matchRef.current;
+      const myFaction: Faction = 'player';
+      if (state.phase !== 'playing') return;
+      const { sx, sy, wx, wy } = screenToWorld(e.clientX, e.clientY);
+      pointerState.hoverWorldX = wx;
+      pointerState.hoverWorldY = wy;
+
+      const mm = getMinimapRect(viewW, viewH, state.worldWidth, state.worldHeight);
+      if (sx >= mm.x && sx <= mm.x + mm.w && sy >= mm.y && sy <= mm.y + mm.h) {
+        if (e.button === 0) {
+          pointerState.isDraggingMinimap = true;
+          jumpCameraFromMinimap(sx, sy);
+          return;
+        }
+      }
+
+      if (e.button === 1 || (e.button === 0 && e.altKey)) {
+        pointerState.isPanning = true;
+        pointerState.panLastX = sx;
+        pointerState.panLastY = sy;
+        return;
+      }
+
+      if (e.button === 2) {
+        pointerState.isDraggingMarquee = false;
+        pointerState.isDragBuilding = false;
+        if (state.activeMissileKind || state.selectedMissileId) {
+          state.activeMissileKind = null;
+          state.selectedMissileId = null;
+          spawnPopup(popups, wx, wy, '✕', '#64748B');
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          return;
+        }
+        if (state.activeBuildMode) {
+          state.activeBuildMode = null;
+          spawnPopup(popups, wx, wy, '✕', '#64748B');
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          return;
+        }
+        if (state.selectedUnitIds.length > 0) {
+          const clickedAllyBarracks = state.buildings.find(
+            (b) =>
+              b.faction !== myFaction &&
+              b.kind === 'barracks' &&
+              b.hp > 0 &&
+              !areFactionsHostile(state, myFaction, b.faction) &&
+              Math.abs(b.x - wx) <= b.width * 0.52 &&
+              Math.abs(b.y - wy) <= b.height * 0.52
+          );
+          if (clickedAllyBarracks) {
+            transferUnitsToAlliedBase(state, state.selectedUnitIds, clickedAllyBarracks.id, myFaction);
+            spawnPopup(popups, clickedAllyBarracks.x, clickedAllyBarracks.y, '⇄', '#1D4ED8');
+            callbacksRef.current.onHudSync(buildHudSnapshot(state));
+            return;
+          }
+        }
+        if (clearUnitSelection(state)) {
+          spawnPopup(popups, wx, wy, '✕', '#64748B');
+          state.lastEventMessage = 'انتخاب نیروها لغو شد.';
+          state.lastEventCounter += 1;
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          return;
+        }
+        const selectedBld = state.buildings.find(
+          (b) => b.id === state.selectedBuildingId && b.faction === myFaction && b.kind === 'barracks'
+        );
+        if (selectedBld) {
+          const rx = Math.max(80, Math.min(state.worldWidth - 80, wx));
+          const ry = Math.max(80, Math.min(state.worldHeight - 80, wy));
+          selectedBld.rallyX = rx;
+          selectedBld.rallyY = ry;
+          pointerState.targetReticleX = rx;
+          pointerState.targetReticleY = ry;
+          pointerState.targetReticleTimer = 0.65;
+          pointerState.targetReticleHostile = false;
+          state.lastEventMessage = 'نقطه تجمع پادگان تنظیم شد.';
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        } else if (state.selectedBuildingId) {
+          state.selectedBuildingId = null;
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        }
+        return;
+      }
+
+      if (e.button === 0) {
+        if (state.activeMissileKind || state.selectedMissileId) {
+          handleTapOrClick(wx, wy);
+          return;
+        }
+        if (state.activeBuildMode) {
+          if (state.activeBuildMode === 'wall' || state.activeBuildMode === 'trench') {
+            pointerState.isDragBuilding = true;
+            pointerState.lastBuildDragX = wx;
+            pointerState.lastBuildDragY = wy;
+            pointerState.lastBuildSegmentId = null;
+            pointerState.dragBuildCount = 0;
+          } else {
+            handleTapOrClick(wx, wy);
+          }
+          return;
+        }
+
+        pointerState.isDraggingMarquee = true;
+        pointerState.dragStartScreenX = sx;
+        pointerState.dragStartScreenY = sy;
+        pointerState.dragCurrentScreenX = sx;
+        pointerState.dragCurrentScreenY = sy;
+      }
+    };
+
+    const handleMouseMove = (e: MouseEvent) => {
+      const state = matchRef.current;
+      const { sx, sy, wx, wy } = screenToWorld(e.clientX, e.clientY);
+      pointerState.hoverWorldX = wx;
+      pointerState.hoverWorldY = wy;
+
+      if (pointerState.isDraggingMinimap) {
+        jumpCameraFromMinimap(sx, sy);
+      } else if (pointerState.isPanning) {
+        const dx = sx - pointerState.panLastX;
+        const dy = sy - pointerState.panLastY;
+        pointerState.panLastX = sx;
+        pointerState.panLastY = sy;
+        userManualCamera = true;
+        cameraRef.current.x -= dx / cameraRef.current.zoom;
+        cameraRef.current.y -= dy / cameraRef.current.zoom;
+      } else if (
+        pointerState.isDragBuilding &&
+        (state.activeBuildMode === 'wall' || state.activeBuildMode === 'trench')
+      ) {
+        const bKind = state.activeBuildMode;
+        const stepLen = bKind === 'wall' ? 34 : 38;
+        let dist = Math.hypot(wx - pointerState.lastBuildDragX, wy - pointerState.lastBuildDragY);
+        if (dist >= stepLen) {
+          const myFacNow: Faction = 'player';
+          while (dist >= stepLen) {
+            const ang = Math.atan2(
+              wy - pointerState.lastBuildDragY,
+              wx - pointerState.lastBuildDragX
+            );
+            if (pointerState.dragBuildCount === 0) {
+              const firstRes = placeBuilding(
+                state,
+                bKind,
+                myFacNow,
+                pointerState.lastBuildDragX,
+                pointerState.lastBuildDragY,
+                true,
+                { angle: ang, prevSegmentId: null }
+              );
+              if (firstRes.ok && firstRes.building) {
+                pointerState.lastBuildSegmentId = firstRes.building.id;
+                gameAudio.playBuild();
+              }
+              pointerState.dragBuildCount += 1;
+            }
+            const nx = pointerState.lastBuildDragX + Math.cos(ang) * stepLen;
+            const ny = pointerState.lastBuildDragY + Math.sin(ang) * stepLen;
+            pointerState.lastBuildDragX = nx;
+            pointerState.lastBuildDragY = ny;
+            const nextRes = placeBuilding(state, bKind, myFacNow, nx, ny, true, {
+              angle: ang,
+              prevSegmentId: pointerState.lastBuildSegmentId,
+            });
+            if (nextRes.ok && nextRes.building) {
+              pointerState.lastBuildSegmentId = nextRes.building.id;
+              gameAudio.playBuild();
+            }
+            pointerState.dragBuildCount += 1;
+            dist = Math.hypot(wx - pointerState.lastBuildDragX, wy - pointerState.lastBuildDragY);
+          }
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        }
+      } else if (pointerState.isDraggingMarquee) {
+        pointerState.dragCurrentScreenX = sx;
+        pointerState.dragCurrentScreenY = sy;
+      }
+    };
+
+    const handleMouseUp = (e: MouseEvent) => {
+      const state = matchRef.current;
+      if (pointerState.isDragBuilding) {
+        pointerState.isDragBuilding = false;
+        const { wx, wy } = screenToWorld(e.clientX, e.clientY);
+        if (pointerState.dragBuildCount === 0) {
+          handleTapOrClick(wx, wy);
+        }
+        pointerState.lastBuildSegmentId = null;
+        pointerState.dragBuildCount = 0;
+        return;
+      }
+      if (pointerState.isDraggingMinimap) {
+        pointerState.isDraggingMinimap = false;
+        return;
+      }
+      if (pointerState.isPanning) {
+        pointerState.isPanning = false;
+        return;
+      }
+      if (!pointerState.isDraggingMarquee || e.button !== 0) return;
+      pointerState.isDraggingMarquee = false;
+
+      const { sx, sy, wx, wy } = screenToWorld(e.clientX, e.clientY);
+      const dragDist = Math.hypot(
+        sx - pointerState.dragStartScreenX,
+        sy - pointerState.dragStartScreenY
+      );
+
+      if (dragDist > 12) {
+        const cam = cameraRef.current;
+        const x1 = (pointerState.dragStartScreenX - viewW * 0.5) / cam.zoom + cam.x;
+        const y1 = (pointerState.dragStartScreenY - viewH * 0.5) / cam.zoom + cam.y;
+        const myFaction: Faction = 'player';
+        state.selectedUnitIds = selectUnitsInWorldRect(state, x1, y1, wx, wy, myFaction);
+        callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        return;
+      }
+
+      handleTapOrClick(wx, wy);
+    };
+
+    // Mobile & Android Touch Support
+    const handleTouchStart = (e: TouchEvent) => {
+      const state = matchRef.current;
+      if (state.phase !== 'playing') return;
+      e.preventDefault();
+
+      if (e.touches.length === 2) {
+        cancelLongPress();
+        pointerState.isDraggingMarquee = false;
+        pointerState.isPanning = false;
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        const midX = (t1.clientX + t2.clientX) * 0.5;
+        const midY = (t1.clientY + t2.clientY) * 0.5;
+        pointerState.pinchStartDist = dist;
+        pointerState.pinchStartZoom = cameraRef.current.zoom;
+        pointerState.pinchMidX = midX;
+        pointerState.pinchMidY = midY;
+        pointerState.twoFingerTapStart = performance.now();
+        pointerState.twoFingerMoved = false;
+        pointerState.twoFingerDistStart = dist;
+        pointerState.twoFingerMidStartX = midX;
+        pointerState.twoFingerMidStartY = midY;
+        pointerState.twoFingerCancelLock = false;
+        return;
+      }
+
+      if (e.touches.length === 1) {
+        cancelLongPress();
+        pointerState.longPressTriggered = false;
+        pointerState.twoFingerCancelLock = false;
+        const touch = e.touches[0];
+        const { sx, sy, wx, wy } = screenToWorld(touch.clientX, touch.clientY);
+        pointerState.hoverWorldX = wx;
+        pointerState.hoverWorldY = wy;
+
+        const mm = getMinimapRect(viewW, viewH, state.worldWidth, state.worldHeight);
+        if (sx >= mm.x && sx <= mm.x + mm.w && sy >= mm.y && sy <= mm.y + mm.h) {
+          pointerState.isDraggingMinimap = true;
+          jumpCameraFromMinimap(sx, sy);
+          return;
+        }
+
+        if (state.activeMissileKind || state.selectedMissileId) {
+          handleTapOrClick(wx, wy);
+          return;
+        }
+
+        if (state.activeBuildMode) {
+          if (state.activeBuildMode === 'wall' || state.activeBuildMode === 'trench') {
+            pointerState.isDragBuilding = true;
+            pointerState.lastBuildDragX = wx;
+            pointerState.lastBuildDragY = wy;
+            pointerState.lastBuildSegmentId = null;
+            pointerState.dragBuildCount = 0;
+          } else {
+            handleTapOrClick(wx, wy);
+          }
+          return;
+        }
+
+        if (touchToolRef.current === 'pan') {
+          pointerState.isPanning = true;
+          pointerState.panLastX = sx;
+          pointerState.panLastY = sy;
+          pointerState.dragStartScreenX = sx;
+          pointerState.dragStartScreenY = sy;
+        } else {
+          pointerState.isDraggingMarquee = true;
+          pointerState.dragStartScreenX = sx;
+          pointerState.dragStartScreenY = sy;
+          pointerState.dragCurrentScreenX = sx;
+          pointerState.dragCurrentScreenY = sy;
+        }
+
+        longPressTimer = window.setTimeout(() => {
+          longPressTimer = null;
+          const liveState = matchRef.current;
+          if (liveState.phase !== 'playing') return;
+          if (liveState.activeMissileKind || liveState.selectedMissileId) {
+            liveState.activeMissileKind = null;
+            liveState.selectedMissileId = null;
+            pointerState.longPressTriggered = true;
+            pointerState.isDraggingMarquee = false;
+            pointerState.isPanning = false;
+            spawnPopup(popups, wx, wy, '✕', '#64748B');
+            callbacksRef.current.onHudSync(buildHudSnapshot(liveState));
+          } else if (liveState.activeBuildMode) {
+            liveState.activeBuildMode = null;
+            pointerState.longPressTriggered = true;
+            pointerState.isDraggingMarquee = false;
+            pointerState.isPanning = false;
+            pointerState.isDragBuilding = false;
+            spawnPopup(popups, wx, wy, '✕', '#64748B');
+            callbacksRef.current.onHudSync(buildHudSnapshot(liveState));
+          } else if (clearUnitSelection(liveState)) {
+            pointerState.longPressTriggered = true;
+            pointerState.isDraggingMarquee = false;
+            pointerState.isPanning = false;
+            spawnPopup(popups, wx, wy, '✕', '#64748B');
+            liveState.lastEventMessage = 'انتخاب نیروها لغو شد.';
+            liveState.lastEventCounter += 1;
+            callbacksRef.current.onHudSync(buildHudSnapshot(liveState));
+          }
+        }, 420);
+      }
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      const state = matchRef.current;
+      if (state.phase !== 'playing') return;
+      e.preventDefault();
+
+      if (e.touches.length === 2 && pointerState.pinchStartDist > 10) {
+        cancelLongPress();
+        userManualZoom = true;
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        const midX = (t1.clientX + t2.clientX) * 0.5;
+        const midY = (t1.clientY + t2.clientY) * 0.5;
+        if (
+          Math.abs(dist - pointerState.twoFingerDistStart) > 14 ||
+          Math.hypot(midX - pointerState.twoFingerMidStartX, midY - pointerState.twoFingerMidStartY) > 14
+        ) {
+          pointerState.twoFingerMoved = true;
+        }
+
+        const scale = dist / pointerState.pinchStartDist;
+        cameraRef.current.zoom = Math.max(0.18, Math.min(1.65, pointerState.pinchStartZoom * scale));
+
+        userManualCamera = true;
+        cameraRef.current.x -= (midX - pointerState.pinchMidX) / cameraRef.current.zoom;
+        cameraRef.current.y -= (midY - pointerState.pinchMidY) / cameraRef.current.zoom;
+        pointerState.pinchMidX = midX;
+        pointerState.pinchMidY = midY;
+        return;
+      }
+
+      if (e.touches.length === 1) {
+        const touch = e.touches[0];
+        const { sx, sy, wx, wy } = screenToWorld(touch.clientX, touch.clientY);
+        pointerState.hoverWorldX = wx;
+        pointerState.hoverWorldY = wy;
+
+        if (Math.hypot(sx - pointerState.dragStartScreenX, sy - pointerState.dragStartScreenY) > 10) {
+          cancelLongPress();
+        }
+
+        if (pointerState.isDraggingMinimap) {
+          jumpCameraFromMinimap(sx, sy);
+        } else if (pointerState.isPanning) {
+          const dx = sx - pointerState.panLastX;
+          const dy = sy - pointerState.panLastY;
+          pointerState.panLastX = sx;
+          pointerState.panLastY = sy;
+          userManualCamera = true;
+          cameraRef.current.x -= dx / cameraRef.current.zoom;
+          cameraRef.current.y -= dy / cameraRef.current.zoom;
+        } else if (
+          pointerState.isDragBuilding &&
+          (state.activeBuildMode === 'wall' || state.activeBuildMode === 'trench')
+        ) {
+          const bKind = state.activeBuildMode;
+          const stepLen = bKind === 'wall' ? 34 : 38;
+          let dist = Math.hypot(wx - pointerState.lastBuildDragX, wy - pointerState.lastBuildDragY);
+          if (dist >= stepLen) {
+            const myFacNow: Faction = 'player';
+            while (dist >= stepLen) {
+              const ang = Math.atan2(
+                wy - pointerState.lastBuildDragY,
+                wx - pointerState.lastBuildDragX
+              );
+              if (pointerState.dragBuildCount === 0) {
+                const firstRes = placeBuilding(
+                  state,
+                  bKind,
+                  myFacNow,
+                  pointerState.lastBuildDragX,
+                  pointerState.lastBuildDragY,
+                  true,
+                  { angle: ang, prevSegmentId: null }
+                );
+                if (firstRes.ok && firstRes.building) {
+                  pointerState.lastBuildSegmentId = firstRes.building.id;
+                  gameAudio.playBuild();
+                }
+                pointerState.dragBuildCount += 1;
+              }
+              const nx = pointerState.lastBuildDragX + Math.cos(ang) * stepLen;
+              const ny = pointerState.lastBuildDragY + Math.sin(ang) * stepLen;
+              pointerState.lastBuildDragX = nx;
+              pointerState.lastBuildDragY = ny;
+              const nextRes = placeBuilding(state, bKind, myFacNow, nx, ny, true, {
+                angle: ang,
+                prevSegmentId: pointerState.lastBuildSegmentId,
+              });
+              if (nextRes.ok && nextRes.building) {
+                pointerState.lastBuildSegmentId = nextRes.building.id;
+                gameAudio.playBuild();
+              }
+              pointerState.dragBuildCount += 1;
+              dist = Math.hypot(wx - pointerState.lastBuildDragX, wy - pointerState.lastBuildDragY);
+            }
+            callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          }
+        } else if (pointerState.isDraggingMarquee) {
+          pointerState.dragCurrentScreenX = sx;
+          pointerState.dragCurrentScreenY = sy;
+        }
+      }
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      cancelLongPress();
+      const wasDragBuilding = pointerState.isDragBuilding;
+      const placedInDrag = pointerState.dragBuildCount;
+      pointerState.isDragBuilding = false;
+      pointerState.lastBuildSegmentId = null;
+      pointerState.dragBuildCount = 0;
+      const state = matchRef.current;
+      if (wasDragBuilding && placedInDrag === 0 && e.touches.length === 0) {
+        const ch = e.changedTouches[0];
+        if (ch && state.phase === 'playing') {
+          const { wx, wy } = screenToWorld(ch.clientX, ch.clientY);
+          handleTapOrClick(wx, wy);
+        }
+        return;
+      }
+      if (e.touches.length > 0) {
+        if (
+          !pointerState.twoFingerMoved &&
+          performance.now() - pointerState.twoFingerTapStart < 320 &&
+          state.phase === 'playing'
+        ) {
+          if (state.activeMissileKind || state.selectedMissileId) {
+            state.activeMissileKind = null;
+            state.selectedMissileId = null;
+            pointerState.twoFingerCancelLock = true;
+            callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          } else if (state.activeBuildMode) {
+            state.activeBuildMode = null;
+            pointerState.twoFingerCancelLock = true;
+            callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          } else if (clearUnitSelection(state)) {
+            pointerState.twoFingerCancelLock = true;
+            state.lastEventMessage = 'انتخاب نیروها لغو شد.';
+            state.lastEventCounter += 1;
+            callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          }
+        }
+        pointerState.pinchStartDist = 0;
+        return;
+      }
+
+      if (pointerState.twoFingerCancelLock || pointerState.longPressTriggered) {
+        pointerState.twoFingerCancelLock = false;
+        pointerState.longPressTriggered = false;
+        pointerState.isPanning = false;
+        pointerState.isDraggingMarquee = false;
+        return;
+      }
+
+      if (pointerState.isDraggingMinimap) {
+        pointerState.isDraggingMinimap = false;
+        return;
+      }
+
+      const changed = e.changedTouches[0];
+      if (!changed) {
+        pointerState.isPanning = false;
+        pointerState.isDraggingMarquee = false;
+        return;
+      }
+
+      const { sx, sy, wx, wy } = screenToWorld(changed.clientX, changed.clientY);
+
+      if (pointerState.isPanning) {
+        pointerState.isPanning = false;
+        const moveDist = Math.hypot(sx - pointerState.dragStartScreenX, sy - pointerState.dragStartScreenY);
+        if (moveDist < 10 && state.phase === 'playing') {
+          handleTapOrClick(wx, wy);
+        }
+        return;
+      }
+
+      if (pointerState.isDraggingMarquee) {
+        pointerState.isDraggingMarquee = false;
+        const dragDist = Math.hypot(sx - pointerState.dragStartScreenX, sy - pointerState.dragStartScreenY);
+        if (dragDist > 16) {
+          const cam = cameraRef.current;
+          const x1 = (pointerState.dragStartScreenX - viewW * 0.5) / cam.zoom + cam.x;
+          const y1 = (pointerState.dragStartScreenY - viewH * 0.5) / cam.zoom + cam.y;
+          const myFaction: Faction = 'player';
+          state.selectedUnitIds = selectUnitsInWorldRect(state, x1, y1, wx, wy, myFaction);
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        } else if (state.phase === 'playing') {
+          handleTapOrClick(wx, wy);
+        }
+      }
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      userManualZoom = true;
+      const factor = e.deltaY > 0 ? 0.9 : 1.1;
+      cameraRef.current.zoom = Math.max(0.14, Math.min(1.65, cameraRef.current.zoom * factor));
+    };
+
+    const handleContextMenu = (e: MouseEvent) => e.preventDefault();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+
+      const state = matchRef.current;
+      const code = e.code;
+
+      if (code === 'Escape' || code === 'KeyP') {
+        if (code === 'Escape') {
+          if (state.activeMissileKind || state.selectedMissileId) {
+            state.activeMissileKind = null;
+            state.selectedMissileId = null;
+            callbacksRef.current.onHudSync(buildHudSnapshot(state));
+            return;
+          }
+          if (state.activeBuildMode) {
+            state.activeBuildMode = null;
+            callbacksRef.current.onHudSync(buildHudSnapshot(state));
+            return;
+          }
+          if (clearUnitSelection(state)) {
+            callbacksRef.current.onHudSync(buildHudSnapshot(state));
+            return;
+          }
+        }
+        if (state.phase === 'playing' || state.phase === 'paused') {
+          e.preventDefault();
+          callbacksRef.current.onTogglePause();
+          return;
+        }
+      }
+
+      if ((code === 'Delete' || code === 'Backspace') && state.phase === 'playing' && state.selectedBuildingId) {
+        const myFac: Faction = 'player';
+        const sel = state.buildings.find(
+          (b) => b.id === state.selectedBuildingId && b.faction === myFac && b.kind !== 'castle' && b.hp > 0
+        );
+        if (sel) {
+          e.preventDefault();
+          demolishBuilding(state, sel.id, myFac);
+          spawnPopup(popups, sel.x, sel.y, '✕', '#B91C1C');
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+          return;
+        }
+      }
+
+      if (code === 'KeyM' && state.phase === 'playing') {
+        callbacksRef.current.onToggleMute();
+      } else if (code === 'KeyF' && state.phase === 'playing') {
+        e.preventDefault();
+        const cam = computePlayerTerritoryCamera(state, viewW, viewH);
+        cameraRef.current.x = cam.x;
+        cameraRef.current.y = cam.y;
+        cameraRef.current.zoom = cam.zoom;
+        userManualCamera = true;
+        userManualZoom = true;
+      } else if (code === 'KeyR' && (state.phase === 'playing' || state.phase === 'gameover')) {
+        callbacksRef.current.onRestart();
+      } else if (code === 'KeyA' && (e.ctrlKey || e.metaKey) && state.phase === 'playing') {
+        e.preventDefault();
+        const myFaction: Faction = 'player';
+        state.selectedUnitIds = state.units
+          .filter((u) => u.faction === myFaction && !u.isDead)
+          .map((u) => u.id);
+        callbacksRef.current.onHudSync(buildHudSnapshot(state));
+      }
+
+      keysPressed.add(code);
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      keysPressed.delete(e.code);
+    };
+
+    const clearInputs = () => {
+      cancelLongPress();
+      keysPressed.clear();
+      pointerState.isDraggingMarquee = false;
+      pointerState.isDragBuilding = false;
+      pointerState.isPanning = false;
+      pointerState.isDraggingMinimap = false;
+      pointerState.pinchStartDist = 0;
+      pointerState.longPressTriggered = false;
+      pointerState.twoFingerCancelLock = false;
+    };
+
+    canvas.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    canvas.addEventListener('touchstart', handleTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', handleTouchMove, { passive: false });
+    canvas.addEventListener('touchend', handleTouchEnd, { passive: false });
+    canvas.addEventListener('touchcancel', clearInputs);
+    canvas.addEventListener('wheel', handleWheel, { passive: false });
+    canvas.addEventListener('contextmenu', handleContextMenu);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', clearInputs);
+    document.addEventListener('visibilitychange', clearInputs);
+
+    let lastTime = performance.now();
+    let hudTimer = 0;
+    let lastObservedPhase = matchRef.current.phase;
+    let rafId = 0;
+    let timeoutId: number | null = null;
+    let disposed = false;
+    let usingPixiTicker = false;
+
+    const tickFrame = (now: number) => {
+      if (disposed) return;
+      const rawDt = (now - lastTime) / 1000;
+      lastTime = now;
+      const dt = Math.min(Math.max(0, rawDt), 0.05);
+      const state = matchRef.current;
+
+      const panSpeed = 760 / Math.max(0.25, cameraRef.current.zoom);
+      if (keysPressed.has('KeyW') || keysPressed.has('ArrowUp')) {
+        cameraRef.current.y -= panSpeed * dt;
+        userManualCamera = true;
+      }
+      if (keysPressed.has('KeyS') || keysPressed.has('ArrowDown')) {
+        cameraRef.current.y += panSpeed * dt;
+        userManualCamera = true;
+      }
+      if (keysPressed.has('KeyA') || keysPressed.has('ArrowLeft')) {
+        cameraRef.current.x -= panSpeed * dt;
+        userManualCamera = true;
+      }
+      if (keysPressed.has('KeyD') || keysPressed.has('ArrowRight')) {
+        cameraRef.current.x += panSpeed * dt;
+        userManualCamera = true;
+      }
+
+      const rawHalfVisW = viewW / (2 * cameraRef.current.zoom);
+      const rawHalfVisH = viewH / (2 * cameraRef.current.zoom);
+      if (rawHalfVisW >= state.worldWidth * 0.5) {
+        cameraRef.current.x = state.worldWidth * 0.5;
+      } else {
+        cameraRef.current.x = Math.max(rawHalfVisW, Math.min(state.worldWidth - rawHalfVisW, cameraRef.current.x));
+      }
+      if (rawHalfVisH >= state.worldHeight * 0.5 + 30) {
+        cameraRef.current.y = state.worldHeight * 0.5;
+      } else {
+        cameraRef.current.y = Math.max(
+          Math.min(state.worldHeight * 0.49, Math.max(0, rawHalfVisH - 20)),
+          Math.min(state.worldHeight - Math.max(0, rawHalfVisH - 40), cameraRef.current.y)
+        );
+      }
+
+      if (state.phase === 'title') {
+        userManualCamera = false;
+        fittedPlayingOnce = false;
+        const panSpanX = Math.max(0, state.worldWidth * 0.5 - Math.min(state.worldWidth * 0.49, rawHalfVisW));
+        const panSpanY = Math.max(0, state.worldHeight * 0.5 - Math.min(state.worldHeight * 0.49, rawHalfVisH));
+        cameraRef.current.x = state.worldWidth * 0.5 + Math.sin(now * 0.00022) * Math.min(180, panSpanX);
+        cameraRef.current.y = state.worldHeight * 0.5 + Math.cos(now * 0.00018) * Math.min(90, panSpanY);
+      }
+
+      const camX = cameraRef.current.x;
+      const camY = cameraRef.current.y;
+      const camZoom = cameraRef.current.zoom;
+      const inAudioZone = (wx: number, wy: number) =>
+        isWorldPointInCameraAudioZone(wx, wy, camX, camY, camZoom, viewW, viewH);
+
+      if (state.phase === 'playing') {
+        const { events } = stepSimulation(state, dt, particles);
+        for (let i = 0; i < events.length; i++) {
+          const ev = events[i];
+          const audible = inAudioZone(ev.x, ev.y);
+          if (ev.type === 'rifle') {
+            if (audible) gameAudio.playRifle(ev.unitKind);
+          } else if (ev.type === 'cannon') {
+            if (audible) gameAudio.playCannon();
+          } else if (ev.type === 'missile_launch') {
+            if (audible) gameAudio.playMissileLaunch();
+          } else if (ev.type === 'build') {
+            if (audible) gameAudio.playBuild();
+            spawnPopup(popups, ev.x, ev.y - 24, '✓', '#1D4ED8');
+          } else if (ev.type === 'explosion') {
+            if (audible) gameAudio.playExplosion(Boolean(ev.heavy));
+            for (let ei = 0; ei < explosions.length; ei++) {
+              const ex = explosions[ei];
+              if (!ex.active) {
+                ex.active = true;
+                ex.x = ev.x;
+                ex.y = ev.y;
+                ex.life = ev.radius ? 0.65 : 0.42;
+                ex.maxLife = ex.life;
+                ex.maxRadius = ev.radius ? Math.max(85, ev.radius * 0.85) : ev.heavy ? 54 : 46;
+                break;
+              }
+            }
+          } else if (ev.type === 'victory') gameAudio.playFanfare(true);
+          else if (ev.type === 'defeat') gameAudio.playFanfare(false);
+        }
+      }
+
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        if (!p.active) continue;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vx *= 0.92;
+        p.vy *= 0.92;
+        p.life -= dt;
+        if (p.life <= 0) p.active = false;
+      }
+
+      for (let i = 0; i < popups.length; i++) {
+        const fp = popups[i];
+        if (!fp.active) continue;
+        fp.life -= dt;
+        if (fp.life <= 0) fp.active = false;
+      }
+
+      for (let i = 0; i < explosions.length; i++) {
+        const ex = explosions[i];
+        if (!ex.active) continue;
+        ex.life -= dt;
+        if (ex.life <= 0) ex.active = false;
+      }
+
+      if (pointerState.targetReticleTimer > 0) {
+        pointerState.targetReticleTimer = Math.max(0, pointerState.targetReticleTimer - dt);
+      }
+
+      if (state.phase !== lastObservedPhase) {
+        const prevPhase = lastObservedPhase;
+        lastObservedPhase = state.phase;
+        if (prevPhase === 'title' && state.phase === 'playing' && !userManualZoom) {
+          const pLayout = getFactionLayout(state, 'player');
+          cameraRef.current.zoom = viewW < 640 ? 0.66 : Math.max(0.82, Math.min(0.95, viewW / 1600));
+          cameraRef.current.x = pLayout.castleX + pLayout.dirX * 260;
+          cameraRef.current.y = pLayout.castleY + pLayout.dirY * 140;
+          fittedPlayingOnce = true;
+        } else if (state.phase === 'playing') {
+          fittedPlayingOnce = true;
+        }
+        callbacksRef.current.onPhaseChange(state.phase);
+        callbacksRef.current.onHudSync(buildHudSnapshot(state));
+      }
+
+      if (state.phase === 'playing') {
+        hudTimer += dt;
+        if (hudTimer >= 0.16) {
+          hudTimer = 0;
+          callbacksRef.current.onHudSync(buildHudSnapshot(state));
+        }
+      }
+
+      const shakeAmt = state.cameraShake * state.cameraShake * 9;
+      const shakeX = shakeAmt > 0.1 ? (Math.random() - 0.5) * shakeAmt : 0;
+      const shakeY = shakeAmt > 0.1 ? (Math.random() - 0.5) * shakeAmt : 0;
+
+      ctx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+      renderTerrainAndBuildings(
+        ctx,
+        viewW,
+        viewH,
+        state,
+        spritesRef.current,
+        crestsRef.current,
+        cameraRef.current,
+        shakeX,
+        shakeY,
+        pointerState,
+        langRef.current,
+        now
+      );
+
+      pixiLayer.syncAndRender(
+        viewW,
+        viewH,
+        state,
+        spritesRef.current,
+        crestsRef.current,
+        cameraRef.current,
+        shakeX,
+        shakeY,
+        particles,
+        explosions,
+        now
+      );
+
+      overlayCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+      renderOverlayHud(
+        overlayCtx,
+        viewW,
+        viewH,
+        state,
+        cameraRef.current,
+        shakeX,
+        shakeY,
+        popups,
+        pointerState
+      );
+    };
+
+    const scheduleIdleOrActive = () => {
+      if (disposed) return;
+      const active = matchRef.current.phase === 'playing' && !document.hidden;
+      if (usingPixiTicker) {
+        if (active) {
+          if (timeoutId !== null) {
+            window.clearTimeout(timeoutId);
+            timeoutId = null;
+          }
+          if (!pixiLayer.app.ticker.started) {
+            lastTime = performance.now();
+            pixiLayer.app.ticker.start();
+          }
+        } else {
+          if (pixiLayer.app.ticker.started) {
+            pixiLayer.app.ticker.stop();
+          }
+          if (timeoutId === null) {
+            const idleYieldMs = document.hidden ? 250 : 120;
+            timeoutId = window.setTimeout(() => {
+              timeoutId = null;
+              if (disposed) return;
+              tickFrame(performance.now());
+              scheduleIdleOrActive();
+            }, idleYieldMs);
+          }
+        }
+        return;
+      }
+
+      if (active) {
+        rafId = requestAnimationFrame(rafLoop);
+      } else {
+        const idleYieldMs = document.hidden ? 250 : 120;
+        timeoutId = window.setTimeout(() => {
+          timeoutId = null;
+          if (!disposed) rafId = requestAnimationFrame(rafLoop);
+        }, idleYieldMs);
+      }
+    };
+
+    const onPixiTick = (_ticker: Ticker) => {
+      if (disposed) return;
+      tickFrame(performance.now());
+      const active = matchRef.current.phase === 'playing' && !document.hidden;
+      if (!active) {
+        scheduleIdleOrActive();
+      }
+    };
+
+    const rafLoop = (now: number) => {
+      if (disposed || usingPixiTicker) return;
+      tickFrame(now);
+      scheduleIdleOrActive();
+    };
+
+    rafId = requestAnimationFrame(rafLoop);
+
+    const handleVisibilityResume = () => {
+      clearInputs();
+      scheduleIdleOrActive();
+    };
+    document.removeEventListener('visibilitychange', clearInputs);
+    document.addEventListener('visibilitychange', handleVisibilityResume);
+
+    // Watch phase transitions reactively so paused/title resumes Pixi ticker promptly on phase switch
+    const phasePollTimer = window.setInterval(() => {
+      if (!disposed) scheduleIdleOrActive();
+    }, 180);
+
+    pixiLayer.init(container, viewW, viewH).then((ok) => {
+      if (disposed || !ok) return;
+      usingPixiTicker = true;
+      cancelAnimationFrame(rafId);
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      pixiLayer.resize(viewW, viewH, currentDpr);
+      pixiLayer.app.ticker.add(onPixiTick);
+      tickFrame(performance.now());
+      scheduleIdleOrActive();
+    });
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      window.clearInterval(phasePollTimer);
+      ro.disconnect();
+      canvas.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      canvas.removeEventListener('touchstart', handleTouchStart);
+      canvas.removeEventListener('touchmove', handleTouchMove);
+      canvas.removeEventListener('touchend', handleTouchEnd);
+      canvas.removeEventListener('touchcancel', clearInputs);
+      canvas.removeEventListener('wheel', handleWheel);
+      canvas.removeEventListener('contextmenu', handleContextMenu);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', clearInputs);
+      document.removeEventListener('visibilitychange', handleVisibilityResume);
+      if (usingPixiTicker) {
+        try {
+          pixiLayer.app.ticker.remove(onPixiTick);
+          pixiLayer.app.ticker.stop();
+        } catch {
+          // ignore cleanup edge case
+        }
+      }
+      pixiLayer.destroy();
+    };
+  }, [matchRef, spritesRef, crestsRef, cameraRef]);
+
+  return (
+    <div ref={containerRef} className="fixed inset-0 overflow-hidden bg-[#E5DEC9]">
+      <canvas
+        ref={canvasRef}
+        data-testid="battlefield-canvas"
+        className="block w-full h-full cursor-crosshair touch-none select-none"
+      />
+      <canvas
+        ref={overlayCanvasRef}
+        data-testid="overlay-canvas"
+        className="pointer-events-none absolute inset-0 w-full h-full z-[2]"
+      />
+    </div>
+  );
+};
+
+function drawCroppedSprite(
+  ctx: CanvasRenderingContext2D,
+  atlas: SpriteAtlas,
+  key: SpriteKey,
+  cx: number,
+  cy: number,
+  targetW: number,
+  targetH: number
+): boolean {
+  const sprite = atlas[key];
+  if (!sprite) return false;
+  ctx.drawImage(sprite.canvas, cx - targetW * 0.5, cy - targetH * 0.5, targetW, targetH);
+  return true;
+}
+
+function drawCroppedSpriteContain(
+  ctx: CanvasRenderingContext2D,
+  atlas: SpriteAtlas,
+  key: SpriteKey,
+  cx: number,
+  cy: number,
+  boxW: number,
+  boxH: number
+): boolean {
+  const sprite = atlas[key];
+  if (!sprite) return false;
+  const aspect = sprite.width / Math.max(1, sprite.height);
+  let drawW = boxW;
+  let drawH = drawW / aspect;
+  if (drawH > boxH) {
+    drawH = boxH;
+    drawW = drawH * aspect;
+  }
+  const bottomY = cy + boxH * 0.5;
+  ctx.drawImage(sprite.canvas, cx - drawW * 0.5, bottomY - drawH, drawW, drawH);
+  return true;
+}
+
+function renderRoads(
+  ctx: CanvasRenderingContext2D,
+  roads: RoadPath[],
+  visLeft: number,
+  visRight: number,
+  visTop: number,
+  visBottom: number
+): void {
+  if (!roads || roads.length === 0) return;
+
+  for (const road of roads) {
+    if (road.points.length < 2) continue;
+
+    let anyVisible = false;
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const p0 = road.points[i];
+      const p1 = road.points[i + 1];
+      if (
+        Math.max(p0.x, p1.x) + road.width >= visLeft &&
+        Math.min(p0.x, p1.x) - road.width <= visRight &&
+        Math.max(p0.y, p1.y) + road.width >= visTop &&
+        Math.min(p0.y, p1.y) - road.width <= visBottom
+      ) {
+        anyVisible = true;
+        break;
+      }
+    }
+    if (!anyVisible) continue;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Warm compacted earth/gravel border
+    ctx.strokeStyle = '#8B7A62';
+    ctx.lineWidth = road.width + 6;
+    ctx.beginPath();
+    ctx.moveTo(road.points[0].x, road.points[0].y);
+    for (let i = 1; i < road.points.length; i++) {
+      ctx.lineTo(road.points[i].x, road.points[i].y);
+    }
+    ctx.stroke();
+
+    // Inner village path bed
+    ctx.strokeStyle = '#D6C6A5';
+    ctx.lineWidth = road.width;
+    ctx.stroke();
+
+    // Subtle wheel-rut center seam
+    ctx.strokeStyle = 'rgba(107, 90, 66, 0.35)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 10]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+}
+
+const TERRITORY_GRID_STEP = 96;
+const MARCHING_EDGES: Record<number, Array<[number, number]>> = {
+  1: [[3, 2]],
+  2: [[2, 1]],
+  3: [[3, 1]],
+  4: [[0, 1]],
+  5: [
+    [3, 0],
+    [2, 1],
+  ],
+  6: [[0, 2]],
+  7: [[3, 0]],
+  8: [[3, 0]],
+  9: [[0, 2]],
+  10: [
+    [0, 1],
+    [3, 2],
+  ],
+  11: [[0, 1]],
+  12: [[3, 1]],
+  13: [[2, 1]],
+  14: [[3, 2]],
+};
+
+let cachedTerritorySeed = -1;
+let cachedTerritoryBuildingKey = -1;
+let cachedTerritoryLastCalcMs = -1000;
+let cachedTerritoryContours = new Map<Faction, number[]>();
+let cachedTerritoryAreas = new Map<Faction, number>();
+let scratchTerritoryField = new Float32Array(0);
+const scratchTerritoryFactionSet = new Set<Faction>();
+const scratchTerritorySegPool: number[][] = [];
+
+function getTerritoryContours(state: RtsMatchState, nowMs = typeof performance !== 'undefined' ? performance.now() : 0): Map<Faction, number[]> {
+  // Lightweight numeric topology hash — zero per-frame string joins and zero recalculation for walking units
+  let bKey = state.buildings.length * 131 + state.worldWidth * 7 + state.worldHeight;
+  for (let i = 0; i < state.buildings.length; i++) {
+    const b = state.buildings[i];
+    if (b.hp > 0 && (b.kind === 'castle' || b.kind === 'barracks' || b.kind === 'planted_flag')) {
+      bKey = (bKey * 31 + Math.round(b.x) + Math.round(b.y) * 3 + Math.round(b.territoryRadius ?? 0)) | 0;
+    }
+  }
+
+  const seedChanged = cachedTerritorySeed !== state.terrainSeed;
+  const structureChanged = cachedTerritoryBuildingKey !== bKey;
+
+  if (!seedChanged && !structureChanged) {
+    return cachedTerritoryContours;
+  }
+
+  for (const prevSegs of cachedTerritoryContours.values()) {
+    prevSegs.length = 0;
+    scratchTerritorySegPool.push(prevSegs);
+  }
+  cachedTerritoryContours.clear();
+  cachedTerritoryAreas.clear();
+  scratchTerritoryFactionSet.clear();
+
+  for (let i = 0; i < state.buildings.length; i++) {
+    const b = state.buildings[i];
+    if (b.hp > 0 && (b.kind === 'castle' || b.kind === 'barracks' || b.kind === 'planted_flag')) {
+      scratchTerritoryFactionSet.add(b.faction);
+    }
+  }
+  const cols = Math.ceil(state.worldWidth / TERRITORY_GRID_STEP);
+  const rows = Math.ceil(state.worldHeight / TERRITORY_GRID_STEP);
+  const stride = cols + 1;
+  const neededFieldLen = stride * (rows + 1);
+  if (scratchTerritoryField.length < neededFieldLen) {
+    scratchTerritoryField = new Float32Array(neededFieldLen);
+  }
+  const field = scratchTerritoryField;
+
+  for (const faction of scratchTerritoryFactionSet) {
+    let insideCells = 0;
+    for (let r = 0; r <= rows; r++) {
+      const y = Math.min(state.worldHeight, r * TERRITORY_GRID_STEP);
+      for (let c = 0; c <= cols; c++) {
+        const x = Math.min(state.worldWidth, c * TERRITORY_GRID_STEP);
+        const ownM = getFactionTerritoryMargin(state, faction, x, y);
+        const enemyM = getBestEnemyTerritoryMargin(state, faction, x, y);
+        const val =
+          enemyM < -TERRITORY_NEUTRAL_GAP
+            ? ownM
+            : Math.min(ownM, ownM - enemyM - TERRITORY_NEUTRAL_GAP);
+        field[r * stride + c] = val;
+        if (r < rows && c < cols && val >= 0) {
+          insideCells += 1;
+        }
+      }
+    }
+    cachedTerritoryAreas.set(
+      faction,
+      Math.round((insideCells * TERRITORY_GRID_STEP * TERRITORY_GRID_STEP) / 100)
+    );
+
+    const segs = scratchTerritorySegPool.pop() ?? [];
+    segs.length = 0;
+    for (let r = 0; r < rows; r++) {
+      const y0 = r * TERRITORY_GRID_STEP;
+      const y1 = Math.min(state.worldHeight, (r + 1) * TERRITORY_GRID_STEP);
+      for (let c = 0; c < cols; c++) {
+        const x0 = c * TERRITORY_GRID_STEP;
+        const x1 = Math.min(state.worldWidth, (c + 1) * TERRITORY_GRID_STEP);
+        const v00 = field[r * stride + c];
+        const v10 = field[r * stride + c + 1];
+        const v11 = field[(r + 1) * stride + c + 1];
+        const v01 = field[(r + 1) * stride + c];
+        const mask =
+          (v00 >= 0 ? 8 : 0) |
+          (v10 >= 0 ? 4 : 0) |
+          (v11 >= 0 ? 2 : 0) |
+          (v01 >= 0 ? 1 : 0);
+        const pairs = MARCHING_EDGES[mask];
+        if (!pairs) continue;
+
+        const writeEdge = (edge: number, outOffset: number) => {
+          const interp = (va: number, vb: number) => {
+            const denom = va - vb;
+            return Math.abs(denom) < 1e-5 ? 0.5 : Math.max(0.05, Math.min(0.95, va / denom));
+          };
+          if (edge === 0) {
+            scratchEdgePts[outOffset] = x0 + (x1 - x0) * interp(v00, v10);
+            scratchEdgePts[outOffset + 1] = y0;
+          } else if (edge === 1) {
+            scratchEdgePts[outOffset] = x1;
+            scratchEdgePts[outOffset + 1] = y0 + (y1 - y0) * interp(v10, v11);
+          } else if (edge === 2) {
+            scratchEdgePts[outOffset] = x0 + (x1 - x0) * interp(v01, v11);
+            scratchEdgePts[outOffset + 1] = y1;
+          } else {
+            scratchEdgePts[outOffset] = x0;
+            scratchEdgePts[outOffset + 1] = y0 + (y1 - y0) * interp(v00, v01);
+          }
+        };
+
+        for (let pi = 0; pi < pairs.length; pi++) {
+          const pair = pairs[pi];
+          writeEdge(pair[0], 0);
+          writeEdge(pair[1], 2);
+          segs.push(scratchEdgePts[0], scratchEdgePts[1], scratchEdgePts[2], scratchEdgePts[3]);
+        }
+      }
+    }
+    if (segs.length > 0) {
+      cachedTerritoryContours.set(faction, segs);
+    } else {
+      scratchTerritorySegPool.push(segs);
+    }
+  }
+
+  cachedTerritorySeed = state.terrainSeed;
+  cachedTerritoryBuildingKey = bKey;
+  cachedTerritoryLastCalcMs = nowMs;
+  return cachedTerritoryContours;
+}
+
+function renderOrganicTerritories(
+  ctx: CanvasRenderingContext2D,
+  state: RtsMatchState,
+  myFaction: Faction
+): void {
+  const contours = getTerritoryContours(state);
+  const highlightOwn =
+    state.phase === 'playing' &&
+    Boolean(state.activeBuildMode || state.activeMissileKind || state.selectedMissileId);
+
+  for (const [faction, segs] of contours.entries()) {
+    if (segs.length < 4) continue;
+    const isOwn = faction === myFaction;
+    const color = getFactionColor(faction);
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (let i = 0; i < segs.length; i += 4) {
+      ctx.moveTo(segs[i], segs[i + 1]);
+      ctx.lineTo(segs[i + 2], segs[i + 3]);
+    }
+
+    if (isOwn && highlightOwn) {
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = 0.16;
+      ctx.lineWidth = 10;
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.82;
+      ctx.lineWidth = 3.2;
+      ctx.setLineDash([14, 10]);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = isOwn ? 0.34 : 0.22;
+      ctx.lineWidth = isOwn ? 2.4 : 2.0;
+      ctx.setLineDash([12, 9]);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+function renderTree(ctx: CanvasRenderingContext2D, tree: TreeProp, now: number, zoom: number): void {
+  const simplified = zoom < 0.34;
+  const r = tree.radius * 1.25;
+  const sway = simplified ? 0 : Math.sin(now * 0.0018 + tree.swayOffset) * 2.4;
+  ctx.save();
+  ctx.translate(tree.x, tree.y);
+
+  if (!simplified) {
+    // Soft ground shadow
+    ctx.fillStyle = 'rgba(36, 34, 28, 0.16)';
+    ctx.beginPath();
+    ctx.ellipse(3, r * 0.55, r * 0.88, r * 0.38, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Trunk
+  ctx.fillStyle = '#5C3A21';
+  ctx.fillRect(-4, 0, 8, r * 0.65);
+
+  if (tree.variant === 'pine') {
+    ctx.fillStyle = tree.tint;
+    ctx.strokeStyle = '#1E291B';
+    ctx.lineWidth = 1.5;
+    const layers = simplified ? 1 : 2;
+    for (let layer = 0; layer < layers; layer++) {
+      const yOff = -layer * (r * 0.58);
+      const halfW = r * (0.95 - layer * 0.22);
+      ctx.beginPath();
+      ctx.moveTo(sway * (layer + 1) * 0.4, yOff - r * 1.15);
+      ctx.lineTo(-halfW, yOff + 5);
+      ctx.lineTo(halfW, yOff + 5);
+      ctx.closePath();
+      ctx.fill();
+      if (!simplified) ctx.stroke();
+    }
+  } else if (tree.variant === 'cypress') {
+    ctx.fillStyle = tree.tint;
+    ctx.strokeStyle = '#1E291B';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.ellipse(sway * 0.5, -r * 0.62, r * 0.52, r * 1.25, sway * 0.02, 0, Math.PI * 2);
+    ctx.fill();
+    if (!simplified) ctx.stroke();
+  } else {
+    // Oak layered canopy
+    ctx.fillStyle = tree.tint;
+    ctx.strokeStyle = '#1E291B';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(sway * 0.5, -r * 0.42, r * 0.85, 0, Math.PI * 2);
+    ctx.fill();
+    if (!simplified) {
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.beginPath();
+      ctx.arc(sway * 0.5 - r * 0.22, -r * 0.6, r * 0.42, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+function renderTerrainAndBuildings(
+  ctx: CanvasRenderingContext2D,
+  viewW: number,
+  viewH: number,
+  state: RtsMatchState,
+  atlas: SpriteAtlas,
+  crests: CrestAtlas,
+  cam: { x: number; y: number; zoom: number },
+  shakeX: number,
+  shakeY: number,
+  pointerState: {
+    hoverWorldX: number;
+    hoverWorldY: number;
+    targetReticleX: number;
+    targetReticleY: number;
+    targetReticleTimer: number;
+    targetReticleHostile: boolean;
+    isDragBuilding: boolean;
+    lastBuildDragX: number;
+    lastBuildDragY: number;
+  },
+  lang: LanguageCode,
+  now: number
+): void {
+  const myFaction: Faction = 'player';
+  const palette = BIOME_PALETTES[state.biome] ?? BIOME_PALETTES.meadow;
+
+  ctx.fillStyle = '#E0D9C8';
+  ctx.fillRect(0, 0, viewW, viewH);
+
+  ctx.save();
+  ctx.translate(viewW * 0.5 + shakeX, viewH * 0.5 + shakeY);
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.translate(-cam.x, -cam.y);
+
+  // Visible world bounds for fast frustum culling on massive 7600x4600 arenas
+  const halfW = viewW / (2 * cam.zoom) + 220;
+  const halfH = viewH / (2 * cam.zoom) + 220;
+  const visLeft = Math.max(0, cam.x - halfW);
+  const visRight = Math.min(state.worldWidth, cam.x + halfW);
+  const visTop = Math.max(0, cam.y - halfH);
+  const visBottom = Math.min(state.worldHeight, cam.y + halfH);
+
+  ctx.fillStyle = palette.groundColor;
+  ctx.fillRect(0, 0, state.worldWidth, state.worldHeight);
+
+  // Grid culled & batched in one path, adaptive spacing at wide zoom
+  const gridStep = cam.zoom < 0.42 ? 320 : 160;
+  ctx.strokeStyle = palette.gridColor;
+  ctx.lineWidth = 1;
+  const startGx = Math.floor(visLeft / gridStep) * gridStep;
+  const startGy = Math.floor(visTop / gridStep) * gridStep;
+  ctx.beginPath();
+  for (let gx = startGx; gx <= visRight; gx += gridStep) {
+    ctx.moveTo(gx, visTop);
+    ctx.lineTo(gx, visBottom);
+  }
+  for (let gy = startGy; gy <= visBottom; gy += gridStep) {
+    ctx.moveTo(visLeft, gy);
+    ctx.lineTo(visRight, gy);
+  }
+  ctx.stroke();
+
+  // Topographic Hill Patches
+  for (const h of state.hills) {
+    if (h.x + h.rx < visLeft || h.x - h.rx > visRight || h.y + h.ry < visTop || h.y - h.ry > visBottom) {
+      continue;
+    }
+    ctx.save();
+    ctx.translate(h.x, h.y);
+    ctx.rotate(h.rotation);
+    ctx.fillStyle = palette.hillColor;
+    ctx.strokeStyle = palette.hillStroke;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, h.rx, h.ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    if (cam.zoom >= 0.35) {
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, h.rx * 0.62, h.ry * 0.62, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Settlement gravel connector roads
+  renderRoads(
+    ctx,
+    state.roads ?? [],
+    visLeft,
+    visRight,
+    visTop,
+    visBottom
+  );
+
+  // Arena outer ink border
+  ctx.strokeStyle = '#24221C';
+  ctx.lineWidth = 5;
+  ctx.strokeRect(12, 12, state.worldWidth - 24, state.worldHeight - 24);
+
+  // Organic non-square wavy faction territory borders (Marching Squares)
+  renderOrganicTerritories(ctx, state, myFaction);
+
+  // Resource Nodes
+  for (const node of state.resourceNodes) {
+    if (node.remaining <= 0) continue;
+    if (node.x < visLeft - 80 || node.x > visRight + 80 || node.y < visTop - 80 || node.y > visBottom + 80) {
+      continue;
+    }
+
+    const showSynergy =
+      state.activeBuildMode &&
+      state.phase === 'playing' &&
+      ((state.activeBuildMode === 'farm' && (node.kind === 'water' || node.kind === 'wheat')) ||
+        (state.activeBuildMode === 'quarry' && (node.kind === 'wood' || node.kind === 'stone')));
+
+    ctx.save();
+    ctx.translate(node.x, node.y);
+
+    if (showSynergy) {
+      ctx.strokeStyle = 'rgba(21, 128, 61, 0.45)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 210, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const drawR = node.radius * 1.15;
+    if (node.kind === 'water') {
+      ctx.fillStyle = 'rgba(37, 99, 235, 0.22)';
+      ctx.beginPath();
+      ctx.arc(0, 0, drawR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#1D4ED8';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.fillStyle = '#1E3A8A';
+      ctx.font = 'bold 13px Vazirmatn, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(getResourceLabel(lang, 'water'), 0, 5);
+    } else if (node.kind === 'wheat') {
+      ctx.fillStyle = 'rgba(217, 119, 6, 0.2)';
+      ctx.beginPath();
+      ctx.arc(0, 0, drawR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#B45309';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.strokeStyle = '#92400E';
+      for (let i = -14; i <= 14; i += 9) {
+        ctx.beginPath();
+        ctx.moveTo(i, 13);
+        ctx.lineTo(i - 2, -13);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#78350F';
+      ctx.font = 'bold 13px Vazirmatn, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(getResourceLabel(lang, 'wheat'), 0, 28);
+    } else if (node.kind === 'wood') {
+      ctx.fillStyle = 'rgba(21, 128, 61, 0.18)';
+      ctx.beginPath();
+      ctx.arc(0, 0, drawR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#15803D';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.fillStyle = '#166534';
+      for (const ox of [-11, 11, 0]) {
+        const oy = ox === 0 ? -7 : 7;
+        ctx.beginPath();
+        ctx.moveTo(ox, oy - 16);
+        ctx.lineTo(ox - 10, oy + 5);
+        ctx.lineTo(ox + 10, oy + 5);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.fillStyle = '#14532D';
+      ctx.font = 'bold 13px Vazirmatn, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(getResourceLabel(lang, 'wood'), 0, 29);
+    } else {
+      ctx.fillStyle = 'rgba(87, 83, 78, 0.22)';
+      ctx.beginPath();
+      ctx.arc(0, 0, drawR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#44403C';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.fillStyle = '#57534E';
+      ctx.fillRect(-18, -9, 16, 14);
+      ctx.fillRect(2, -14, 17, 18);
+      ctx.fillStyle = '#292524';
+      ctx.font = 'bold 13px Vazirmatn, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(getResourceLabel(lang, 'stone'), 0, 28);
+    }
+    ctx.restore();
+  }
+
+  // Procedural 2D Trees (visible frustum)
+  for (const tree of state.trees) {
+    if (tree.x < visLeft - 40 || tree.x > visRight + 40 || tree.y < visTop - 40 || tree.y > visBottom + 40) {
+      continue;
+    }
+    renderTree(ctx, tree, now, cam.zoom);
+  }
+
+  // Curved Tactical Arcs (frustum-culled)
+  for (const arc of state.tacticalArcs) {
+    const arcMargin = arc.radius + 48;
+    if (
+      arc.cx + arcMargin < visLeft ||
+      arc.cx - arcMargin > visRight ||
+      arc.cy + arcMargin < visTop ||
+      arc.cy - arcMargin > visBottom
+    ) {
+      continue;
+    }
+    const color = getFactionColor(arc.faction);
+    ctx.save();
+    ctx.translate(arc.cx, arc.cy);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, arc.radius * 0.65, arc.facingAngle - 0.88, arc.facingAngle + 0.88);
+    ctx.stroke();
+
+    ctx.setLineDash([5, 5]);
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(0, 0, arc.radius * 0.78, arc.facingAngle - 0.75, arc.facingAngle + 0.75);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+
+    const labelX = Math.cos(arc.facingAngle) * (arc.radius * 0.72);
+    const labelY = Math.sin(arc.facingAngle) * (arc.radius * 0.72) - 10;
+    ctx.fillStyle = '#F9F7F2';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(labelX - 20, labelY - 10, 40, 17);
+    ctx.strokeRect(labelX - 20, labelY - 10, 40, 17);
+    ctx.fillStyle = color;
+    ctx.font = '700 11px JetBrains Mono, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${arc.cohesionPct}%`, labelX, labelY + 2);
+    ctx.restore();
+  }
+
+  // Selected Barracks Rally Line
+  const selectedBld = state.buildings.find(
+    (b) => b.id === state.selectedBuildingId && b.faction === myFaction && b.kind === 'barracks' && b.hp > 0
+  );
+  if (selectedBld) {
+    ctx.save();
+    ctx.strokeStyle = '#1D4ED8';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.moveTo(selectedBld.x, selectedBld.y);
+    ctx.lineTo(selectedBld.rallyX, selectedBld.rallyY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#1D4ED8';
+    ctx.beginPath();
+    ctx.arc(selectedBld.rallyX, selectedBld.rallyY, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Target Command Reticle
+  if (pointerState.targetReticleTimer > 0) {
+    const tNorm = pointerState.targetReticleTimer / 0.7;
+    ctx.save();
+    ctx.translate(pointerState.targetReticleX, pointerState.targetReticleY);
+    ctx.globalAlpha = tNorm;
+    ctx.strokeStyle = pointerState.targetReticleHostile ? '#B91C1C' : '#1D4ED8';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 12 + (1 - tNorm) * 20, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  renderFortificationLines(ctx, state, visLeft, visRight, visTop, visBottom);
+
+  const dict = t(lang);
+  scratchOwnBarracksIds.length = 0;
+  scratchVisibleBuildings.length = 0;
+  for (let i = 0; i < state.buildings.length; i++) {
+    const b = state.buildings[i];
+    if (b.hp <= 0) continue;
+    if (b.kind === 'barracks' && b.faction === myFaction) {
+      scratchOwnBarracksIds.push(b.id);
+    }
+    if (b.x >= visLeft - 140 && b.x <= visRight + 140 && b.y >= visTop - 140 && b.y <= visBottom + 140) {
+      scratchVisibleBuildings.push(b);
+    }
+  }
+  for (const arr of scratchBarracksOrdersMap.values()) {
+    arr.length = 0;
+    scratchTrainingOrderPool.push(arr);
+  }
+  scratchBarracksOrdersMap.clear();
+  for (let i = 0; i < state.trainingQueue.length; i++) {
+    const q = state.trainingQueue[i];
+    if (!q.barracksId) continue;
+    let arr = scratchBarracksOrdersMap.get(q.barracksId);
+    if (!arr) {
+      arr = scratchTrainingOrderPool.pop() ?? [];
+      scratchBarracksOrdersMap.set(q.barracksId, arr);
+    }
+    arr.push(q);
+  }
+  scratchVisibleBuildings.sort((a, b) => a.y - b.y);
+  for (let bi = 0; bi < scratchVisibleBuildings.length; bi++) {
+    const b = scratchVisibleBuildings[bi];
+    const crestId = state.factionCrests?.[b.faction] ?? 'crest5';
+    const rawFactionName =
+      state.factionNames?.[b.faction] ||
+      (b.faction === myFaction ? state.demoPlayerName || dict.myCastle : FACTION_META[b.faction].labelFa);
+    const labelOverride = localizeFactionLabel(b.faction, lang, rawFactionName);
+    const activePact =
+      b.kind === 'castle' && b.faction !== myFaction
+        ? getActivePactBetween(state, myFaction, b.faction)
+        : undefined;
+    const pactBadge = activePact
+      ? activePact.kind === 'alliance_permanent'
+        ? dict.statusAlliance
+        : `${dict.statusPeace} ${Math.ceil(activePact.remainingSeconds)}s`
+      : undefined;
+    const barracksIndex =
+      b.kind === 'barracks' && b.faction === myFaction ? scratchOwnBarracksIds.indexOf(b.id) + 1 : undefined;
+    const barracksOrders = b.kind === 'barracks' ? scratchBarracksOrdersMap.get(b.id) : undefined;
+    const activeOrder = barracksOrders?.[0];
+    let unitLabelForBadge: string | undefined;
+    if (activeOrder) {
+      switch (activeOrder.unitKind) {
+        case 'rifle_square':
+          unitLabelForBadge = dict.rifleSquare;
+          break;
+        case 'rifle_diamond':
+          unitLabelForBadge = dict.rifleDiamond;
+          break;
+        case 'rifle_scout':
+          unitLabelForBadge = dict.rifleScout;
+          break;
+        case 'rifle_elite':
+          unitLabelForBadge = dict.rifleElite;
+          break;
+        case 'bomber':
+          unitLabelForBadge = dict.bomber;
+          break;
+        case 'flag_bearer':
+          unitLabelForBadge = dict.flagBearer;
+          break;
+        case 'tank':
+          unitLabelForBadge = dict.tank;
+          break;
+      }
+    }
+    const barracksDisplayName = b.name ? localizeEntityLabel(b.name, lang) : undefined;
+    renderBuilding(
+      ctx,
+      b,
+      atlas,
+      crests[crestId],
+      state.selectedBuildingId === b.id,
+      now,
+      labelOverride,
+      pactBadge,
+      barracksIndex && barracksIndex > 0 ? barracksIndex : undefined,
+      barracksOrders,
+      unitLabelForBadge,
+      barracksDisplayName
+    );
+  }
+
+  if (state.activeBuildMode && state.phase === 'playing') {
+    const bp = BUILDING_BLUEPRINTS[state.activeBuildMode];
+    const valid = isValidBuildLocation(
+      state,
+      state.activeBuildMode,
+      myFaction,
+      pointerState.hoverWorldX,
+      pointerState.hoverWorldY
+    );
+    ctx.save();
+    ctx.globalAlpha = 0.72;
+    ctx.fillStyle = valid ? 'rgba(21, 128, 61, 0.22)' : 'rgba(185, 28, 28, 0.26)';
+    ctx.strokeStyle = valid ? '#15803D' : '#B91C1C';
+    ctx.lineWidth = 2.4;
+
+    if (state.activeBuildMode === 'wall' || state.activeBuildMode === 'trench') {
+      const stripWidth = state.activeBuildMode === 'wall' ? 22 : 28;
+      if (pointerState.isDragBuilding) {
+        const x0 = pointerState.lastBuildDragX;
+        const y0 = pointerState.lastBuildDragY;
+        const x1 = pointerState.hoverWorldX;
+        const y1 = pointerState.hoverWorldY;
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = valid ? 'rgba(21, 128, 61, 0.35)' : 'rgba(185, 28, 28, 0.35)';
+        ctx.lineWidth = stripWidth;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+
+        ctx.setLineDash([7, 6]);
+        ctx.strokeStyle = valid ? '#15803D' : '#B91C1C';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else {
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = valid ? 'rgba(21, 128, 61, 0.38)' : 'rgba(185, 28, 28, 0.38)';
+        ctx.lineWidth = stripWidth;
+        ctx.beginPath();
+        ctx.moveTo(pointerState.hoverWorldX - 18, pointerState.hoverWorldY);
+        ctx.lineTo(pointerState.hoverWorldX + 18, pointerState.hoverWorldY);
+        ctx.stroke();
+
+        ctx.strokeStyle = valid ? '#15803D' : '#B91C1C';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(pointerState.hoverWorldX, pointerState.hoverWorldY, stripWidth * 0.56, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    } else {
+      ctx.fillRect(
+        pointerState.hoverWorldX - bp.width * 0.5,
+        pointerState.hoverWorldY - bp.height * 0.5,
+        bp.width,
+        bp.height
+      );
+      ctx.strokeRect(
+        pointerState.hoverWorldX - bp.width * 0.5,
+        pointerState.hoverWorldY - bp.height * 0.5,
+        bp.width,
+        bp.height
+      );
+    }
+    ctx.restore();
+  }
+
+  // Render physical placed missile launch pads on the ground
+  for (const pm of state.placedMissiles ?? []) {
+    if (pm.hp <= 0) continue;
+    if (pm.x < visLeft - 70 || pm.x > visRight + 70 || pm.y < visTop - 70 || pm.y > visBottom + 70) {
+      continue;
+    }
+    const pmColor = getFactionColor(pm.faction);
+    const isPadSelected = state.selectedMissileId === pm.id && pm.faction === myFaction;
+    ctx.save();
+    ctx.translate(pm.x, pm.y);
+
+    if (isPadSelected) {
+      const pulse = 0.65 + Math.sin(now * 0.01) * 0.25;
+      ctx.strokeStyle = '#1D4ED8';
+      ctx.globalAlpha = pulse;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, pm.radius + 9, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    const padR = pm.radius * 1.22;
+    // Ground shadow + octagonal concrete launch pad
+    ctx.fillStyle = 'rgba(36, 34, 28, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(2, 7, padR + 4, padR * 0.72, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#57534E';
+    ctx.strokeStyle = pmColor;
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    for (let k = 0; k < 8; k++) {
+      const ang = (k / 8) * Math.PI * 2 + Math.PI / 8;
+      const px = Math.cos(ang) * padR;
+      const py = Math.sin(ang) * padR * 0.82;
+      if (k === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Blast pit dark ring
+    ctx.fillStyle = '#1C1917';
+    ctx.beginPath();
+    ctx.ellipse(0, 1, padR * 0.56, padR * 0.44, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Upright missile sprite mounted on pad
+    const mSprite = atlas[pm.kind];
+    const mDrawH = pm.kind === 'missile_3' ? 62 : pm.kind === 'missile_2' ? 54 : 46;
+    if (mSprite) {
+      const mDrawW = mDrawH * (mSprite.width / Math.max(1, mSprite.height));
+      ctx.drawImage(mSprite.canvas, -mDrawW * 0.5, -mDrawH * 0.72, mDrawW, mDrawH);
+    } else {
+      ctx.fillStyle = pmColor;
+      ctx.fillRect(-6, -24, 12, 26);
+    }
+    ctx.restore();
+  }
+
+  // Step 1 Missile Pad placement footprint preview
+  if (state.activeMissileKind && state.phase === 'playing') {
+    const mbp = MISSILE_BLUEPRINTS[state.activeMissileKind];
+    const validPad = isValidMissilePadLocation(
+      state,
+      myFaction,
+      pointerState.hoverWorldX,
+      pointerState.hoverWorldY
+    );
+    ctx.save();
+    ctx.fillStyle = validPad ? 'rgba(21, 128, 61, 0.22)' : 'rgba(185, 28, 28, 0.25)';
+    ctx.strokeStyle = validPad ? '#15803D' : '#B91C1C';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(pointerState.hoverWorldX, pointerState.hoverWorldY, 24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    if (validPad) {
+      ctx.setLineDash([14, 10]);
+      ctx.strokeStyle = 'rgba(21, 128, 61, 0.38)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(pointerState.hoverWorldX, pointerState.hoverWorldY, mbp.rangeKm, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Step 2 Selected Missile Pad target reticle & range circle centered on pad
+  if (state.selectedMissileId && state.phase === 'playing') {
+    const selectedPad = (state.placedMissiles ?? []).find(
+      (pm) => pm.id === state.selectedMissileId && pm.faction === myFaction && pm.hp > 0
+    );
+    if (selectedPad) {
+      const mbp = MISSILE_BLUEPRINTS[selectedPad.kind];
+      const dist = Math.hypot(
+        pointerState.hoverWorldX - selectedPad.x,
+        pointerState.hoverWorldY - selectedPad.y
+      );
+      const inRange = dist <= mbp.rangeKm;
+
+      ctx.save();
+      ctx.setLineDash([14, 10]);
+      ctx.strokeStyle = 'rgba(185, 28, 28, 0.58)';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(selectedPad.x, selectedPad.y, mbp.rangeKm, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.setLineDash([6, 5]);
+      ctx.fillStyle = inRange ? 'rgba(22, 163, 74, 0.16)' : 'rgba(185, 28, 28, 0.2)';
+      ctx.strokeStyle = inRange ? '#15803D' : '#B91C1C';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(pointerState.hoverWorldX, pointerState.hoverWorldY, mbp.blastRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(pointerState.hoverWorldX - 18, pointerState.hoverWorldY);
+      ctx.lineTo(pointerState.hoverWorldX + 18, pointerState.hoverWorldY);
+      ctx.moveTo(pointerState.hoverWorldX, pointerState.hoverWorldY - 18);
+      ctx.lineTo(pointerState.hoverWorldX, pointerState.hoverWorldY + 18);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  ctx.restore();
+}
+
+let prevOverlayHadExtra = false;
+let prevMinimapKey = '';
+
+function renderOverlayHud(
+  ctx: CanvasRenderingContext2D,
+  viewW: number,
+  viewH: number,
+  state: RtsMatchState,
+  cam: { x: number; y: number; zoom: number },
+  shakeX: number,
+  shakeY: number,
+  popups: FloatingPopup[],
+  pointerState: {
+    isDraggingMarquee: boolean;
+    dragStartScreenX: number;
+    dragStartScreenY: number;
+    dragCurrentScreenX: number;
+    dragCurrentScreenY: number;
+  }
+): void {
+  let hasPopup = false;
+  for (let i = 0; i < popups.length; i++) {
+    if (popups[i].active) {
+      hasPopup = true;
+      break;
+    }
+  }
+
+  const showMinimap = state.phase === 'playing' || state.phase === 'paused';
+  const hasMarquee = pointerState.isDraggingMarquee;
+  const needsExtra = hasPopup || hasMarquee;
+  const mm = showMinimap ? getMinimapRect(viewW, viewH, state.worldWidth, state.worldHeight) : null;
+  const mmKey = mm ? `${viewW}x${viewH}:${mm.x},${mm.y},${mm.w},${mm.h}` : '';
+
+  if (needsExtra || prevOverlayHadExtra || mmKey !== prevMinimapKey) {
+    ctx.clearRect(0, 0, viewW, viewH);
+  } else if (mm) {
+    ctx.clearRect(mm.x - 3, mm.y - 3, mm.w + 6, mm.h + 6);
+  }
+
+  prevOverlayHadExtra = needsExtra;
+  prevMinimapKey = mmKey;
+
+  if (hasPopup) {
+    ctx.save();
+    ctx.translate(viewW * 0.5 + shakeX, viewH * 0.5 + shakeY);
+    ctx.scale(cam.zoom, cam.zoom);
+    ctx.translate(-cam.x, -cam.y);
+    ctx.font = 'bold 13px Vazirmatn, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#F9F7F2';
+    for (let i = 0; i < popups.length; i++) {
+      const fp = popups[i];
+      if (!fp.active) continue;
+      const progress = 1 - fp.life / fp.maxLife;
+      ctx.globalAlpha = Math.max(0, fp.life / fp.maxLife);
+      ctx.strokeText(fp.text, fp.x, fp.y - progress * 26);
+      ctx.fillStyle = fp.color;
+      ctx.fillText(fp.text, fp.x, fp.y - progress * 26);
+    }
+    ctx.restore();
+  }
+
+  if (showMinimap) {
+    renderMinimap(ctx, viewW, viewH, state, cam);
+  }
+
+  if (hasMarquee) {
+    const x = Math.min(pointerState.dragStartScreenX, pointerState.dragCurrentScreenX);
+    const y = Math.min(pointerState.dragStartScreenY, pointerState.dragCurrentScreenY);
+    const w = Math.abs(pointerState.dragCurrentScreenX - pointerState.dragStartScreenX);
+    const h = Math.abs(pointerState.dragCurrentScreenY - pointerState.dragStartScreenY);
+    if (w > 4 || h > 4) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(29, 78, 216, 0.14)';
+      ctx.strokeStyle = '#1D4ED8';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+      ctx.restore();
+    }
+  }
+}
+
+let minimapBgCache: {
+  canvas: HTMLCanvasElement;
+  seed: number;
+  biome: string;
+  w: number;
+  h: number;
+  roadsCount: number;
+  activeNodesCount: number;
+} | null = null;
+
+function renderMinimap(
+  ctx: CanvasRenderingContext2D,
+  viewW: number,
+  viewH: number,
+  state: RtsMatchState,
+  cam: { x: number; y: number; zoom: number }
+): void {
+  const palette = BIOME_PALETTES[state.biome] ?? BIOME_PALETTES.meadow;
+  const mm = getMinimapRect(viewW, viewH, state.worldWidth, state.worldHeight);
+  const sx = mm.w / state.worldWidth;
+  const sy = mm.h / state.worldHeight;
+
+  let activeNodesCount = 0;
+  for (let i = 0; i < state.resourceNodes.length; i++) {
+    if (state.resourceNodes[i].remaining > 0) activeNodesCount += 1;
+  }
+  const roadsCount = state.roads ? state.roads.length : 0;
+
+  if (
+    !minimapBgCache ||
+    minimapBgCache.seed !== state.terrainSeed ||
+    minimapBgCache.biome !== state.biome ||
+    minimapBgCache.w !== mm.w ||
+    minimapBgCache.h !== mm.h ||
+    minimapBgCache.roadsCount !== roadsCount ||
+    minimapBgCache.activeNodesCount !== activeNodesCount
+  ) {
+    const off = minimapBgCache?.canvas ?? document.createElement('canvas');
+    off.width = Math.max(1, mm.w);
+    off.height = Math.max(1, mm.h);
+    const octx = off.getContext('2d');
+    if (octx) {
+      octx.fillStyle = palette.groundColor;
+      octx.fillRect(0, 0, mm.w, mm.h);
+
+      if (state.roads && state.roads.length > 0) {
+        octx.strokeStyle = 'rgba(139, 122, 98, 0.55)';
+        octx.lineWidth = 1.6;
+        for (const rd of state.roads) {
+          if (rd.points.length < 2) continue;
+          octx.beginPath();
+          octx.moveTo(rd.points[0].x * sx, rd.points[0].y * sy);
+          for (let i = 1; i < rd.points.length; i++) {
+            octx.lineTo(rd.points[i].x * sx, rd.points[i].y * sy);
+          }
+          octx.stroke();
+        }
+      }
+
+      octx.fillStyle = 'rgba(21, 128, 61, 0.45)';
+      for (const t of state.trees) {
+        octx.fillRect(t.x * sx - 0.8, t.y * sy - 0.8, 1.6, 1.6);
+      }
+
+      for (const n of state.resourceNodes) {
+        if (n.remaining <= 0) continue;
+        octx.fillStyle =
+          n.kind === 'water'
+            ? '#2563EB'
+            : n.kind === 'wheat'
+              ? '#D97706'
+              : n.kind === 'wood'
+                ? '#15803D'
+                : '#57534E';
+        octx.fillRect(n.x * sx - 1.5, n.y * sy - 1.5, 3, 3);
+      }
+    }
+    minimapBgCache = {
+      canvas: off,
+      seed: state.terrainSeed,
+      biome: state.biome,
+      w: mm.w,
+      h: mm.h,
+      roadsCount,
+      activeNodesCount,
+    };
+  }
+
+  ctx.save();
+  ctx.drawImage(minimapBgCache.canvas, mm.x, mm.y);
+  ctx.strokeStyle = '#24221C';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(mm.x, mm.y, mm.w, mm.h);
+
+  for (const b of state.buildings) {
+    if (b.hp <= 0) continue;
+    ctx.fillStyle = getFactionColor(b.faction);
+    const sz = b.kind === 'castle' ? 5.5 : 3;
+    ctx.fillRect(mm.x + b.x * sx - sz * 0.5, mm.y + b.y * sy - sz * 0.5, sz, sz);
+  }
+
+  for (const u of state.units) {
+    if (u.isDead) continue;
+    ctx.fillStyle = getFactionColor(u.faction);
+    ctx.fillRect(mm.x + u.x * sx - 1, mm.y + u.y * sy - 1, 2, 2);
+  }
+
+  const visW = (viewW / cam.zoom) * sx;
+  const visH = (viewH / cam.zoom) * sy;
+  const vx = mm.x + (cam.x * sx - visW * 0.5);
+  const vy = mm.y + (cam.y * sy - visH * 0.5);
+  const rx0 = Math.max(mm.x, vx);
+  const ry0 = Math.max(mm.y, vy);
+  const rx1 = Math.min(mm.x + mm.w, vx + visW);
+  const ry1 = Math.min(mm.y + mm.h, vy + visH);
+  if (rx1 > rx0 && ry1 > ry0) {
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+  }
+  ctx.restore();
+}
+
+function renderBuilding(
+  ctx: CanvasRenderingContext2D,
+  b: Building,
+  atlas: SpriteAtlas,
+  crestImg: HTMLImageElement | undefined,
+  isSelected: boolean,
+  now: number,
+  labelOverride?: string,
+  pactBadge?: string,
+  barracksIndex?: number,
+  barracksOrders?: TrainingOrder[],
+  activeUnitLabel?: string,
+  barracksDisplayName?: string
+): void {
+  const factionColor = getFactionColor(b.faction);
+  ctx.save();
+  ctx.translate(b.x, b.y);
+
+  const isFortLine = b.kind === 'wall' || b.kind === 'trench';
+  const isFlagStructure = b.kind === 'planted_flag';
+  const visW = isFortLine || isFlagStructure ? b.width : Math.round(b.width * 1.28);
+  const visH = isFortLine || isFlagStructure ? b.height : Math.round(b.height * 1.28);
+
+  if (b.kind === 'farm' || b.kind === 'quarry') {
+    ctx.fillStyle = 'rgba(36, 34, 28, 0.14)';
+    ctx.beginPath();
+    ctx.ellipse(0, visH * 0.34, visW * 0.46, visH * 0.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (!isFortLine && !isFlagStructure) {
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.moveTo(-visW * 0.66, visH * 0.48);
+    ctx.lineTo(visW * 0.66, visH * 0.48);
+    ctx.stroke();
+  }
+
+  if (isSelected) {
+    ctx.strokeStyle = factionColor;
+    ctx.lineWidth = 2.4;
+    if (isFortLine || isFlagStructure) {
+      ctx.beginPath();
+      ctx.arc(0, 0, isFlagStructure ? 32 : 22, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      ctx.strokeRect(-visW * 0.54, -visH * 0.54, visW * 1.08, visH * 1.08);
+    }
+  }
+
+  ctx.globalAlpha = b.buildProgress < 1 ? 0.45 + b.buildProgress * 0.55 : 1;
+
+  if (b.kind === 'castle') {
+    const castleKey: SpriteKey =
+      b.faction === 'player' || Math.round(hashUnitSeed(b.faction) * 10) % 2 === 0
+        ? 'castle'
+        : 'castle_stronghold';
+    const drawn =
+      drawCroppedSpriteContain(ctx, atlas, castleKey, 0, 0, visW, visH) ||
+      drawCroppedSpriteContain(ctx, atlas, 'castle', 0, 0, visW, visH);
+    if (!drawn) {
+      ctx.fillStyle = '#24221C';
+      ctx.fillRect(-visW * 0.4, -visH * 0.4, visW * 0.8, visH * 0.85);
+    }
+    const wave = Math.sin(now * 0.005 + b.x) * 2.2;
+    const poleX = 0;
+    const poleTopY = -visH * 0.82;
+    const poleBaseY = -visH * 0.44;
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(poleX, poleBaseY);
+    ctx.lineTo(poleX, poleTopY);
+    ctx.stroke();
+
+    const fx = poleX + 1;
+    const fy = poleTopY + 2 + wave * 0.3;
+    const fw = 42;
+    const fh = 27;
+    if (crestImg && crestImg.complete && crestImg.naturalWidth > 0) {
+      ctx.save();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(fx, fy, fw, fh);
+      ctx.drawImage(crestImg, fx + 1, fy + 1, fw - 2, fh - 2);
+      ctx.strokeStyle = factionColor;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(fx, fy, fw, fh);
+      ctx.restore();
+    } else {
+      drawCroppedSprite(ctx, atlas, 'flag', 20, -visH * 0.64 + wave * 0.25, 56, 56);
+    }
+
+    const label = labelOverride || FACTION_META[b.faction].labelFa;
+    ctx.fillStyle = factionColor;
+    ctx.fillRect(-48, visH * 0.53, 96, 19);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 11px Vazirmatn, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(label.slice(0, 14), 0, visH * 0.53 + 13);
+
+    if (pactBadge) {
+      ctx.fillStyle = '#FEF3C7';
+      ctx.strokeStyle = '#24221C';
+      ctx.lineWidth = 1.4;
+      ctx.fillRect(-48, -visH * 0.5 - 34, 96, 18);
+      ctx.strokeRect(-48, -visH * 0.5 - 34, 96, 18);
+      ctx.fillStyle = '#92400E';
+      ctx.font = 'bold 10.5px Vazirmatn, sans-serif';
+      ctx.fillText(pactBadge.slice(0, 16), 0, -visH * 0.5 - 21);
+    }
+  } else if (b.kind === 'house') {
+    const drawn = drawCroppedSpriteContain(ctx, atlas, 'house', 0, 0, visW, visH);
+    if (!drawn) {
+      ctx.fillStyle = '#24221C';
+      ctx.fillRect(-visW * 0.45, -visH * 0.45, visW * 0.9, visH * 0.9);
+    }
+  } else if (b.kind === 'apartment') {
+    const aptKey: SpriteKey = hashUnitSeed(b.id) < 0.6 ? 'apartment_mid' : 'apartment_tall';
+    const altKey: SpriteKey = aptKey === 'apartment_mid' ? 'apartment_tall' : 'apartment_mid';
+    const drawn = drawCroppedSpriteContain(ctx, atlas, aptKey, 0, 0, visW, visH);
+    if (!drawn) {
+      drawCroppedSpriteContain(ctx, atlas, altKey, 0, 0, visW, visH);
+    }
+  } else if (b.kind === 'barracks') {
+    const drawn = drawCroppedSprite(ctx, atlas, 'barracks', 0, 0, visW, visH);
+    if (!drawn) {
+      drawCroppedSprite(ctx, atlas, 'apartment_mid', -14, -2, visW * 0.55, visH * 0.88);
+    }
+    // Fly the chosen faction crest cleanly on the Modern Military Base spire flagpole
+    const wave = Math.sin(now * 0.005 + b.x) * 2.0;
+    const poleX = visW * 0.01;
+    const poleTopY = -visH * 0.54;
+    const poleBaseY = -visH * 0.31;
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(poleX, poleBaseY);
+    ctx.lineTo(poleX, poleTopY);
+    ctx.stroke();
+
+    const flagX = poleX + 1;
+    const flagY = poleTopY + 1 + wave * 0.25;
+    const flagW = 32;
+    const flagH = 21;
+    if (crestImg && crestImg.complete && crestImg.naturalWidth > 0) {
+      ctx.save();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(flagX, flagY, flagW, flagH);
+      ctx.drawImage(crestImg, flagX + 1, flagY + 1, flagW - 2, flagH - 2);
+      ctx.strokeStyle = factionColor;
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(flagX, flagY, flagW, flagH);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = factionColor;
+      ctx.fillRect(flagX, flagY, flagW, flagH);
+    }
+
+    if (barracksIndex) {
+      ctx.save();
+      ctx.fillStyle = isSelected ? '#1D4ED8' : '#24221C';
+      ctx.fillRect(visW * 0.5 - 26, -visH * 0.5 + 2, 24, 16);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = 'bold 10.5px JetBrains Mono, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`#${barracksIndex}`, visW * 0.5 - 14, -visH * 0.5 + 14);
+      ctx.restore();
+    }
+
+    if (barracksDisplayName || b.name) {
+      ctx.save();
+      ctx.fillStyle = '#F9F7F2';
+      ctx.strokeStyle = factionColor;
+      ctx.lineWidth = 1.3;
+      ctx.fillRect(-46, visH * 0.52, 92, 16);
+      ctx.strokeRect(-46, visH * 0.52, 92, 16);
+      ctx.fillStyle = '#24221C';
+      ctx.font = 'bold 10px Vazirmatn, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText((barracksDisplayName || b.name || '').slice(0, 15), 0, visH * 0.52 + 12);
+      ctx.restore();
+    }
+
+    if (barracksOrders && barracksOrders.length > 0 && activeUnitLabel) {
+      const head = barracksOrders[0];
+      const pct = Math.max(0, Math.min(1, 1 - head.remainingTime / Math.max(0.1, head.totalTime)));
+      ctx.save();
+      ctx.fillStyle = '#F9F7F2';
+      ctx.strokeStyle = '#24221C';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(-50, -visH * 0.5 - 34, 100, 19);
+      ctx.strokeRect(-50, -visH * 0.5 - 34, 100, 19);
+      ctx.fillStyle = '#DCFCE7';
+      ctx.fillRect(-49, -visH * 0.5 - 33, Math.round(98 * pct), 17);
+      ctx.fillStyle = '#24221C';
+      ctx.font = 'bold 10.5px Vazirmatn, sans-serif';
+      ctx.textAlign = 'center';
+      const txt =
+        barracksOrders.length > 1
+          ? `${activeUnitLabel} ×${barracksOrders.length}`
+          : activeUnitLabel;
+      ctx.fillText(txt.slice(0, 15), 0, -visH * 0.5 - 20);
+      ctx.restore();
+    }
+  } else if (b.kind === 'farm') {
+    const drawn = drawCroppedSprite(ctx, atlas, 'farm', 0, 0, visW, visH);
+    if (!drawn) {
+      ctx.fillStyle = '#FEF3C7';
+      ctx.strokeStyle = '#92400E';
+      ctx.lineWidth = 2;
+      ctx.fillRect(-visW * 0.45, -visH * 0.4, visW * 0.9, visH * 0.8);
+      ctx.strokeRect(-visW * 0.45, -visH * 0.4, visW * 0.9, visH * 0.8);
+    }
+  } else if (b.kind === 'quarry') {
+    const drawn = drawCroppedSprite(ctx, atlas, 'quarry', 0, 0, visW, visH);
+    if (!drawn) {
+      ctx.fillStyle = '#E7E5E4';
+      ctx.strokeStyle = '#44403C';
+      ctx.lineWidth = 2;
+      ctx.fillRect(-visW * 0.45, -visH * 0.4, visW * 0.9, visH * 0.8);
+      ctx.strokeRect(-visW * 0.45, -visH * 0.4, visW * 0.9, visH * 0.8);
+    }
+  } else if (b.kind === 'planted_flag') {
+    // Anchored territory ground halo
+    ctx.save();
+    ctx.strokeStyle = factionColor;
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.arc(0, 2, 27, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Stone plinth / ground anchor
+    ctx.fillStyle = 'rgba(36, 34, 28, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(2, 10, 20, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#78716C';
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 2.2;
+    ctx.fillRect(-16, -2, 32, 12);
+    ctx.strokeRect(-16, -2, 32, 12);
+
+    ctx.fillStyle = factionColor;
+    ctx.fillRect(-12, 1, 24, 5);
+
+    // Tall iron flagpole + golden finial
+    const wave = Math.sin(now * 0.006 + b.x * 0.04) * 2.5;
+    const poleTopY = -56;
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 3.4;
+    ctx.beginPath();
+    ctx.moveTo(0, 5);
+    ctx.lineTo(0, poleTopY);
+    ctx.stroke();
+
+    ctx.fillStyle = '#F59E0B';
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(0, poleTopY - 2, 4.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Waving planted banner with faction crest
+    const fx = 2;
+    const fy = poleTopY + 1 + wave * 0.3;
+    const fw = 40;
+    const fh = 26;
+    if (crestImg && crestImg.complete && crestImg.naturalWidth > 0) {
+      ctx.save();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(fx, fy, fw, fh);
+      ctx.drawImage(crestImg, fx + 1, fy + 1, fw - 2, fh - 2);
+      ctx.strokeStyle = factionColor;
+      ctx.lineWidth = 2.2;
+      ctx.strokeRect(fx, fy, fw, fh);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = factionColor;
+      ctx.strokeStyle = '#24221C';
+      ctx.lineWidth = 1.8;
+      ctx.fillRect(fx, fy, fw, fh);
+      ctx.strokeRect(fx, fy, fw, fh);
+    }
+  } else if (b.kind === 'wall' || b.kind === 'trench') {
+    // Rendered continuously as road-like fortification ribbons by renderFortificationLines()
+  }
+
+  if (b.hitFlash > 0) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    if (isFortLine) {
+      ctx.beginPath();
+      ctx.arc(0, 0, 18, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillRect(-visW * 0.5, -visH * 0.5, visW, visH);
+    }
+  }
+
+  if (!isFortLine || b.hp < b.maxHp || isSelected) {
+    const hpRatio = Math.max(0, b.hp / b.maxHp);
+    const barW = isFortLine ? 34 : visW * 0.84;
+    const barY = isFortLine ? -24 : -visH * 0.5 - 12;
+    ctx.fillStyle = 'rgba(36, 34, 28, 0.85)';
+    ctx.fillRect(-barW * 0.5, barY, barW, isFortLine ? 4.5 : 5.5);
+    ctx.fillStyle = factionColor;
+    ctx.fillRect(-barW * 0.5, barY, barW * hpRatio, isFortLine ? 4.5 : 5.5);
+  }
+
+  ctx.restore();
+}
+
+function renderFortificationLines(
+  ctx: CanvasRenderingContext2D,
+  state: RtsMatchState,
+  visLeft: number,
+  visRight: number,
+  visTop: number,
+  visBottom: number
+): void {
+  scratchActiveForts.length = 0;
+  for (let i = 0; i < state.buildings.length; i++) {
+    const b = state.buildings[i];
+    if ((b.kind === 'trench' || b.kind === 'wall') && b.hp > 0) {
+      scratchActiveForts.push(b);
+    }
+  }
+  if (scratchActiveForts.length === 0) return;
+
+  scratchFortById.clear();
+  scratchHasChild.clear();
+  for (let i = 0; i < scratchActiveForts.length; i++) {
+    scratchFortById.set(scratchActiveForts[i].id, scratchActiveForts[i]);
+  }
+  for (let i = 0; i < scratchActiveForts.length; i++) {
+    const b = scratchActiveForts[i];
+    if (b.prevSegmentId && scratchFortById.has(b.prevSegmentId)) {
+      scratchHasChild.add(b.prevSegmentId);
+    }
+  }
+
+  scratchTrenchSpans.length = 0;
+  scratchWallSpans.length = 0;
+
+  for (let i = 0; i < scratchActiveForts.length; i++) {
+    const b = scratchActiveForts[i];
+    const prevObj = b.prevSegmentId ? scratchFortById.get(b.prevSegmentId) : undefined;
+    const prev = prevObj && prevObj.kind === b.kind && prevObj.faction === b.faction ? prevObj : null;
+
+    let x1: number;
+    let y1: number;
+    let x2: number;
+    let y2: number;
+    let ang: number;
+
+    if (prev) {
+      x1 = prev.x;
+      y1 = prev.y;
+      x2 = b.x;
+      y2 = b.y;
+      ang = Math.atan2(y2 - y1, x2 - x1);
+    } else if (!scratchHasChild.has(b.id)) {
+      ang = b.angle ?? 0;
+      const halfSpan = b.kind === 'wall' ? 16 : 18;
+      x1 = b.x - Math.cos(ang) * halfSpan;
+      y1 = b.y - Math.sin(ang) * halfSpan;
+      x2 = b.x + Math.cos(ang) * halfSpan;
+      y2 = b.y + Math.sin(ang) * halfSpan;
+    } else {
+      // Root segment whose outgoing child already bridges cleanly from this point
+      continue;
+    }
+
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
+    if (maxX < visLeft - 140 || minX > visRight + 140 || maxY < visTop - 140 || minY > visBottom + 140) {
+      continue;
+    }
+
+    const fortKind: 'trench' | 'wall' = b.kind === 'trench' ? 'trench' : 'wall';
+    const span = acquireFortSpan(
+      x1,
+      y1,
+      x2,
+      y2,
+      ang,
+      Math.hypot(x2 - x1, y2 - y1),
+      b.buildProgress < 1 ? 0.5 + b.buildProgress * 0.5 : 1,
+      fortKind
+    );
+    if (fortKind === 'trench') {
+      scratchTrenchSpans.push(span);
+    } else {
+      scratchWallSpans.push(span);
+    }
+  }
+  const trenchSpans = scratchTrenchSpans;
+  const wallSpans = scratchWallSpans;
+
+  // 1) Continuous road-like Trenches (سنگر خطی جبهه)
+  if (trenchSpans.length > 0) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Outer dark ink border
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 31;
+    for (const sp of trenchSpans) {
+      ctx.globalAlpha = sp.alpha;
+      ctx.beginPath();
+      ctx.moveTo(sp.x1, sp.y1);
+      ctx.lineTo(sp.x2, sp.y2);
+      ctx.stroke();
+    }
+
+    // Earthen berm rim
+    ctx.strokeStyle = '#6B5338';
+    ctx.lineWidth = 27;
+    for (const sp of trenchSpans) {
+      ctx.globalAlpha = sp.alpha;
+      ctx.beginPath();
+      ctx.moveTo(sp.x1, sp.y1);
+      ctx.lineTo(sp.x2, sp.y2);
+      ctx.stroke();
+    }
+
+    // Recessed trench channel
+    ctx.strokeStyle = '#3E2F1E';
+    ctx.lineWidth = 16;
+    for (const sp of trenchSpans) {
+      ctx.globalAlpha = sp.alpha;
+      ctx.beginPath();
+      ctx.moveTo(sp.x1, sp.y1);
+      ctx.lineTo(sp.x2, sp.y2);
+      ctx.stroke();
+    }
+
+    // Wooden duckboard planks perpendicular to trench axis
+    ctx.strokeStyle = '#785838';
+    ctx.lineWidth = 2.4;
+    for (const sp of trenchSpans) {
+      ctx.globalAlpha = sp.alpha;
+      const nx = -Math.sin(sp.ang);
+      const ny = Math.cos(sp.ang);
+      const steps = Math.max(2, Math.floor(sp.len / 10));
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const tFrac = i / steps;
+        const px = sp.x1 + (sp.x2 - sp.x1) * tFrac;
+        const py = sp.y1 + (sp.y2 - sp.y1) * tFrac;
+        ctx.moveTo(px - nx * 6, py - ny * 6);
+        ctx.lineTo(px + nx * 6, py + ny * 6);
+      }
+      ctx.stroke();
+    }
+
+    // Continuous burlap sandbag parapet along front edge
+    for (const sp of trenchSpans) {
+      ctx.globalAlpha = sp.alpha;
+      const nx = -Math.sin(sp.ang);
+      const ny = Math.cos(sp.ang);
+      const bagCount = Math.max(2, Math.round(sp.len / 13));
+      for (let i = 0; i <= bagCount; i++) {
+        const tFrac = i / bagCount;
+        const bx = sp.x1 + (sp.x2 - sp.x1) * tFrac - nx * 10;
+        const by = sp.y1 + (sp.y2 - sp.y1) * tFrac - ny * 10;
+        ctx.save();
+        ctx.translate(bx, by);
+        ctx.rotate(sp.ang);
+        ctx.fillStyle = i % 2 === 0 ? '#C2A673' : '#A88B59';
+        ctx.strokeStyle = '#24221C';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 7.2, 4.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // 2) Continuous road-like 3D Brown Walls (دیوار سه‌بعدی قهوه‌ای پیوسته)
+  if (wallSpans.length > 0) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Ground drop shadow
+    ctx.strokeStyle = 'rgba(36, 34, 28, 0.28)';
+    ctx.lineWidth = 24;
+    for (const sp of wallSpans) {
+      ctx.globalAlpha = sp.alpha;
+      ctx.beginPath();
+      ctx.moveTo(sp.x1 + 3, sp.y1 + 7);
+      ctx.lineTo(sp.x2 + 3, sp.y2 + 7);
+      ctx.stroke();
+    }
+
+    // 3D vertical lower brown masonry skirt outline
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 23;
+    for (const sp of wallSpans) {
+      ctx.globalAlpha = sp.alpha;
+      ctx.beginPath();
+      ctx.moveTo(sp.x1, sp.y1 + 5);
+      ctx.lineTo(sp.x2, sp.y2 + 5);
+      ctx.stroke();
+    }
+
+    // 3D vertical lower brown masonry fill
+    ctx.strokeStyle = '#5C3A21';
+    ctx.lineWidth = 19;
+    for (const sp of wallSpans) {
+      ctx.globalAlpha = sp.alpha;
+      ctx.beginPath();
+      ctx.moveTo(sp.x1, sp.y1 + 5);
+      ctx.lineTo(sp.x2, sp.y2 + 5);
+      ctx.stroke();
+    }
+
+    // 3D elevated top brown cap outline
+    ctx.strokeStyle = '#24221C';
+    ctx.lineWidth = 21;
+    for (const sp of wallSpans) {
+      ctx.globalAlpha = sp.alpha;
+      ctx.beginPath();
+      ctx.moveTo(sp.x1, sp.y1 - 3);
+      ctx.lineTo(sp.x2, sp.y2 - 3);
+      ctx.stroke();
+    }
+
+    // 3D elevated warm brown rampart cap
+    ctx.strokeStyle = '#8B5A2B';
+    ctx.lineWidth = 17;
+    for (const sp of wallSpans) {
+      ctx.globalAlpha = sp.alpha;
+      ctx.beginPath();
+      ctx.moveTo(sp.x1, sp.y1 - 3);
+      ctx.lineTo(sp.x2, sp.y2 - 3);
+      ctx.stroke();
+    }
+
+    // Top specular ridge
+    ctx.strokeStyle = '#A47148';
+    ctx.lineWidth = 6;
+    for (const sp of wallSpans) {
+      ctx.globalAlpha = sp.alpha;
+      ctx.beginPath();
+      ctx.moveTo(sp.x1, sp.y1 - 4);
+      ctx.lineTo(sp.x2, sp.y2 - 4);
+      ctx.stroke();
+    }
+
+    // Perpendicular masonry/timber joints along the brown rampart
+    ctx.strokeStyle = 'rgba(36, 34, 28, 0.36)';
+    ctx.lineWidth = 1.3;
+    for (const sp of wallSpans) {
+      ctx.globalAlpha = sp.alpha;
+      const nx = -Math.sin(sp.ang);
+      const ny = Math.cos(sp.ang);
+      const joints = Math.max(2, Math.floor(sp.len / 14));
+      ctx.beginPath();
+      for (let i = 1; i < joints; i++) {
+        const tFrac = i / joints;
+        const px = sp.x1 + (sp.x2 - sp.x1) * tFrac;
+        const py = sp.y1 + (sp.y2 - sp.y1) * tFrac - 3;
+        ctx.moveTo(px - nx * 7.5, py - ny * 7.5);
+        ctx.lineTo(px + nx * 7.5, py + ny * 7.5);
+      }
+      ctx.stroke();
+    }
+
+    for (let i = 0; i < wallSpans.length; i++) {
+      scratchFortSpanPool.push(wallSpans[i]);
+    }
+    wallSpans.length = 0;
+  }
+
+  for (let i = 0; i < trenchSpans.length; i++) {
+    scratchFortSpanPool.push(trenchSpans[i]);
+  }
+  trenchSpans.length = 0;
+}
+
+function hashUnitSeed(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967295;
+}
